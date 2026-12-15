@@ -1,0 +1,153 @@
+# Lab Environment Monitor
+
+Logs temperature and humidity from the chambers and rooms of the CPULD labs and
+shows them live on the lab PC: one card per measurement point, plus a chart of
+the last 1, 24 or 48 hours with the setpoint band.
+
+The devices are never put on the university network. Each one is cabled
+directly to a lab PC, and that PC writes one CSV file per day. A copy of each
+file can go to a OneDrive folder so a dashboard elsewhere can read all labs.
+
+## Installing on a lab PC
+
+No Python and no installer are needed.
+
+1. Open **Releases** on this repository and download the zip for the lab,
+   for example `LabMonitor-lab1-v0.6.0.zip`.
+2. Unzip it to a folder on the PC, for example `C:\LabMonitor`.
+3. Double-click `LabMonitor.exe`.
+
+The zip holds the program and that lab's settings file, so there is nothing to
+configure by hand. `READ ME FIRST.txt` inside the zip covers start-up at
+sign-in and updating.
+
+The PC also needs a fixed address on the cable that goes to the devices (see
+[Network addresses](#network-addresses)). Changing that usually needs an
+administrator, once per PC.
+
+## How deployment is kept standard
+
+- **One program for every PC.** `lab_monitor.py` is the same everywhere.
+- **One settings file per lab**, kept here in `configs/`. Each release zips the
+  program with each settings file. To change what a lab reads, edit its file
+  here and publish a release; do not edit the copy on the PC, because the next
+  update replaces it.
+- **Adding a PC** means adding one file to `configs/`.
+
+| Settings file | PC | Reads |
+|---|---|---|
+| `configs/lab1.json` | Lab 1 PC | Chamber 1 (reach-in), Chamber 2 (walk-in) |
+| `configs/corrugated-lab.json` | Corrugated Lab PC | Corrugated Lab room |
+
+## Publishing a new version
+
+1. Change `__version__` near the top of `lab_monitor.py`.
+2. Either push a tag with the same number (`v0.6.1`), or open the **Actions**
+   tab, choose **Build the Windows program**, press **Run workflow** and tick
+   **Publish**.
+
+The workflow tests the source against simulated devices, packages
+`LabMonitor.exe`, runs the same tests against the packaged program, and only
+then publishes the zips. A failed test means no release.
+
+## Devices
+
+| Device | `driver` | Connection | Checked on the real device |
+|---|---|---|---|
+| Tenney walk-in, Synergy Quattro controller | `quattro` | Ethernet, port 5000 | Yes |
+| Tenney TC30 reach-in, Watlow F4T controller | `f4t` | Ethernet, port 5025 | Yes |
+| Omega iTHX-SD | `ithx` | Ethernet, port 2000 | Yes |
+| Vaisala TMP1 on the Vaisala USB adapter | `vaisala` | USB | Yes on a Mac, not yet on Windows |
+
+The program only sends read requests. It cannot change a setpoint, a profile,
+a unit or a calibration on any device.
+
+## Network addresses
+
+The devices use private addresses that exist only on the cable between the
+device and the PC.
+
+| Device | Address | Mask set on the device |
+|---|---|---|
+| Chamber 2 (walk-in) | 10.10.1.3 | 255.255.255.0 |
+| Chamber 1 (reach-in) | 10.10.1.8 | 255.0.0.0 |
+| Omega iTHX-SD | 192.168.1.200 | not recorded |
+
+On the Lab 1 PC, with both chambers on one small switch, the PC's port on that
+switch should be `10.10.1.100` with mask `255.255.255.0` and no gateway. This
+arrangement has not been tried yet; so far both chambers were read from one
+computer using two separate USB Ethernet adapters.
+
+## Settings file
+
+```json
+{
+  "title": "Lab Environment Monitor - Lab 1",
+  "data_dir": "data",
+  "sync_dir": "",
+  "sync_minutes": 5,
+  "default_hours": 24,
+  "fullscreen": false,
+  "points": [
+    {
+      "name": "Chamber 2 (walk-in)",
+      "device": "Tenney walk-in, Synergy Quattro",
+      "driver": "quattro",
+      "host": "10.10.1.3",
+      "port": 5000,
+      "interval_s": 30,
+      "tolerances": {"temperature": 1.0, "relative_humidity": 2.0}
+    }
+  ]
+}
+```
+
+- `data_dir`: where the daily files go. A plain name means a folder beside the
+  program.
+- `sync_dir`: a second folder (for example in OneDrive) that receives a copy
+  every `sync_minutes`. Empty means no copy. `~` stands for the user's home
+  folder, so one value can work on every PC.
+- `tolerances`: for a chamber, the allowed distance from the controller's own
+  setpoint. The card shows "Out of range" outside it.
+- `targets`: for a room or a sensor with no setpoint, a fixed target, written
+  as `{"temperature": {"target": 23.0, "tolerance": 1.0}}`.
+- `optional`: `true` for a probe that is only plugged in sometimes. It shows
+  "Not connected" instead of a fault.
+- `decimals`: decimals shown and logged for that point (default 1).
+
+## Data files
+
+One file per PC per day, named `<pc-name>_<YYYY-MM-DD>.csv`:
+
+```
+timestamp_utc,timestamp_local,location,device,sensor,quantity,value,unit
+2026-12-15T20:38:13Z,2026-12-15 15:38:13,Chamber 1 (reach-in),"Tenney TC30, Watlow F4T",chamber,temperature,23.0,degC
+```
+
+Quantities: `temperature`, `relative_humidity`, `dew_point`,
+`temperature_setpoint`, `relative_humidity_setpoint`.
+
+## Check tools
+
+`tools/` holds small read-only scripts for bringing up a new device. Each
+prints what it finds and saves it to `data/<name>_check.txt`.
+
+| Script | For |
+|---|---|
+| `quattro_check.py` | Synergy Quattro controller |
+| `f4t_check.py` | Watlow F4T controller |
+| `ithx_reader.py` | Omega iTHX-SD |
+| `tmp1_check.py` | Vaisala TMP1 on its USB adapter |
+| `net_check.sh` | macOS: why a device is not reachable |
+
+## Running from source
+
+```
+python -m pip install -r requirements.txt
+python lab_monitor.py --demo                      preview with simulated data
+python lab_monitor.py --config configs/lab1.json
+python tests/run_tests.py
+```
+
+On a Mac the Vaisala USB adapter has no driver, so the program talks to it
+directly. That needs `python -m pip install -r requirements-mac.txt`.

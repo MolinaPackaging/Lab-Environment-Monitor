@@ -1,0 +1,20 @@
+{
+  "title": "Lab Environment Monitor - Corrugated Lab",
+  "data_dir": "data",
+  "sync_dir": "",
+  "sync_minutes": 5,
+  "default_hours": 24,
+  "fullscreen": false,
+  "points": [
+    {
+      "name": "Corrugated Lab room",
+      "device": "Omega iTHX-SD",
+      "driver": "ithx",
+      "host": "192.168.1.200",
+      "port": 2000,
+      "sensor": "probe1",
+      "interval_s": 30,
+      "targets": {}
+    }
+  ]
+}

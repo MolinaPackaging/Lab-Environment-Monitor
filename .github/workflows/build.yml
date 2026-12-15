@@ -1,0 +1,92 @@
+name: Build the Windows program
+
+# Runs when a version tag (v0.6.0) is pushed, or by hand from the Actions tab.
+# It tests the source, packages LabMonitor.exe, tests the packaged program,
+# and makes one zip per lab (the .exe plus that lab's settings file).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the zips as a release (otherwise they are only attached to this run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Test the source against simulated devices
+        timeout-minutes: 8
+        run: python tests/run_tests.py
+
+      - name: Read the version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (python lab_monitor.py --version).Trim()
+          "version=$version" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match __version__ $version in lab_monitor.py"
+          }
+
+      - name: Package LabMonitor.exe
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name LabMonitor lab_monitor.py
+
+      - name: Test the packaged program against simulated devices
+        timeout-minutes: 8
+        run: python tests/run_tests.py --exe dist/LabMonitor.exe
+
+      - name: Show the program's error log if a test failed
+        if: failure()
+        shell: pwsh
+        run: if (Test-Path dist/lab_monitor_errors.log) { Get-Content dist/lab_monitor_errors.log }
+
+      - name: Make one zip per lab
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force release | Out-Null
+          Get-ChildItem configs/*.json | ForEach-Object {
+            $stage = "stage/LabMonitor-$($_.BaseName)"
+            New-Item -ItemType Directory -Force $stage | Out-Null
+            Copy-Item dist/LabMonitor.exe $stage/
+            Copy-Item $_.FullName "$stage/lab_monitor_config.json"
+            Copy-Item docs/INSTALL.txt "$stage/READ ME FIRST.txt"
+            Compress-Archive -Path "$stage/*" -DestinationPath "release/LabMonitor-$($_.BaseName)-v$version.zip"
+          }
+          Get-ChildItem release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LabMonitor-v${{ steps.version.outputs.version }}
+          path: release/*.zip
+
+      - name: Publish the release
+        if: github.ref_type == 'tag' || inputs.publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v${{ steps.version.outputs.version }}"
+          $files = Get-ChildItem release/*.zip | ForEach-Object { $_.FullName }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $files --clobber
+          } else {
+            gh release create $tag $files --target $env:GITHUB_SHA --title "Lab Monitor $tag" --generate-notes
+          }

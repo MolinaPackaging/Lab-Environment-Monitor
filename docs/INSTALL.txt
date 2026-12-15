@@ -1,0 +1,31 @@
+LAB ENVIRONMENT MONITOR - INSTALLING ON A LAB PC
+================================================
+
+This folder holds everything one lab PC needs:
+
+  LabMonitor.exe             the program (no installation, no Python needed)
+  lab_monitor_config.json    the settings for THIS lab: which devices it reads
+
+1. Copy this whole folder to the PC, for example to  C:\LabMonitor
+   Keep the two files together.
+
+2. Double-click LabMonitor.exe.
+   If Windows shows "Windows protected your PC", choose More info > Run anyway.
+   (The program is not code-signed. It comes from the lab's own repository.)
+
+3. You should see one card per measurement point. A card that says
+   "No data yet" means the PC cannot reach that device: check the cable and
+   the PC's network address for that cable (see the repository README).
+
+Readings are saved in a "data" folder next to the program, one file per day.
+
+TO START IT AUTOMATICALLY when someone signs in to the PC:
+   press Windows+R, type  shell:startup  and press Enter, then put a shortcut
+   to LabMonitor.exe in the folder that opens.
+
+TO UPDATE: download the newer zip for this lab and replace both files.
+   The "data" folder is not touched.
+
+Keys in the window:  F11 full screen,  Esc leave full screen.
+If something goes wrong, error messages are in lab_monitor_errors.log
+next to the program.

@@ -1,0 +1,3 @@
+# What the program needs to run from source.
+matplotlib>=3.5
+pyserial>=3.5        # Vaisala probe on a COM port (Windows)

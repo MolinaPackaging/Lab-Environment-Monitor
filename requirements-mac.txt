@@ -1,0 +1,3 @@
+# Extra packages for reading the Vaisala USB adapter on a Mac, which has no driver for it.
+pyusb>=1.2
+libusb-package>=1.0.26

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.build_venv/
+build/
+dist/
+*.spec
+# Measurement data and per-PC settings stay on the PC, not in the repository
+data/
+lab_monitor_config.json
+.DS_Store
+Thumbs.db
+Desktop.ini
+.claude/

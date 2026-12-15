@@ -43,12 +43,12 @@ import sys
 import tempfile
 import threading
 import time
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 CONFIG_NAME = "lab_monitor_config.json"
 CSV_HEADER = ["timestamp_utc", "timestamp_local", "location", "device",
@@ -82,29 +82,38 @@ DEFAULT_CONFIG = {
 }
 
 DEMO_CONFIG = {
-    "title": "Lab Environment Monitor",
+    "title": "Lab 1",
+    "notice": "Preview with simulated data. Nothing is being measured.",
     "data_dir": "",
     "sync_dir": "",
     "sync_minutes": 5,
     "default_hours": 24,
     "fullscreen": False,
     "points": [
-        {"name": "Conditioning room", "device": "Simulated", "driver": "demo",
-         "sensor": "probe1", "interval_s": 5,
-         "demo": {"temperature": 23.0, "relative_humidity": 50.0},
-         "targets": {"temperature": {"target": 23.0, "tolerance": 1.0},
-                     "relative_humidity": {"target": 50.0, "tolerance": 2.0}}},
-        {"name": "Walk-in fridge", "device": "Simulated", "driver": "demo",
-         "sensor": "probe1", "interval_s": 5,
-         "demo": {"temperature": 5.0, "relative_humidity": 70.0},
+        {"name": "Chamber 1 (reach-in)", "device": "Tenney TC30, Watlow F4T", "driver": "demo",
+         "activity": "ISTA 3A conditioning, until Friday", "interval_s": 5,
+         "demo": {"temperature": 23.0, "relative_humidity": 52.6,
+                  "temperature_setpoint": 23.0, "relative_humidity_setpoint": 50.0},
+         "tolerances": {"temperature": 1.0, "relative_humidity": 2.0}},
+        {"name": "Chamber 2 (walk-in)", "device": "Tenney walk-in, Synergy Quattro", "driver": "demo",
+         "activity": "Standard conditioning", "interval_s": 5,
+         "demo": {"temperature": 23.0, "relative_humidity": 50.0,
+                  "temperature_setpoint": 23.0, "relative_humidity_setpoint": 50.0},
+         "tolerances": {"temperature": 1.0, "relative_humidity": 2.0}},
+        {"name": "Walk-in fridge", "device": "Simulated sensor", "driver": "demo", "interval_s": 5,
+         "demo": {"temperature": 5.0},
          "targets": {"temperature": {"target": 5.0, "tolerance": 2.0}}},
+        {"name": "Reference probe", "device": "Vaisala TMP1", "driver": "demo", "interval_s": 5,
+         "optional": True, "decimals": 2, "demo": {"offline": True}},
     ]
 }
 
 
 # ---------------------------------------------------------------------------
 #  Drivers: one function per kind of device.
-#  Each returns a list of (sensor, quantity, value) tuples.
+#  Each returns a list of (sensor, quantity, value) tuples. A quantity that
+#  starts with "_" is a status text for the display (such as "_profile"),
+#  not a measurement, and is not logged.
 # ---------------------------------------------------------------------------
 
 SRAC_PATTERN = re.compile(r"([THD])([12])\s*([+-]?\d+(?:\.\d+)?)")
@@ -238,6 +247,10 @@ def read_f4t(point: dict) -> list[tuple[str, str, float]]:
             if fahrenheit and quantity.startswith("temperature"):
                 value = (value - 32.0) * 5.0 / 9.0
             readings.append((sensor, quantity, value))
+        try:                             # status only, shown on the tile, not logged
+            readings.append((sensor, "_profile", _ask(sock, ":PROGRAM:SELECTED:STATE?")))
+        except OSError:
+            pass
     if not any(q == "temperature" for _s, q, _v in readings):
         raise OSError(f"no usable reply from {host}:{port}")
     return readings
@@ -414,12 +427,17 @@ def read_demo(point: dict) -> list[tuple[str, str, float]]:
     """Simulated values for previewing the window without any device."""
     now = time.time()
     base = point.get("demo", {})
+    if base.get("offline"):
+        raise OSError("simulated: not connected")
     seed = (sum(map(ord, point.get("name", ""))) % 17) / 3.0
     temp = demo_value(base.get("temperature", 23.0), 0.6, now, seed) + random.uniform(-0.05, 0.05)
     out = [("probe1", "temperature", round(temp, 1))]
     if "relative_humidity" in base:
         rh = demo_value(base["relative_humidity"], 1.6, now, seed + 1.0) + random.uniform(-0.2, 0.2)
         out.append(("probe1", "relative_humidity", round(rh, 1)))
+    for key in ("temperature_setpoint", "relative_humidity_setpoint"):
+        if key in base:
+            out.append(("probe1", key, float(base[key])))
     return out
 
 
@@ -539,6 +557,8 @@ class Store:
         with self.lock:
             for point in points:
                 base = point.get("demo", {})
+                if base.get("offline"):
+                    continue
                 seed = (sum(map(ord, point["name"])) % 17) / 3.0
                 for step in range(48 * 60, 0, -1):
                     epoch = now - step * 60
@@ -547,6 +567,9 @@ class Store:
                     if "relative_humidity" in base:
                         self._remember(point["name"], "relative_humidity", epoch,
                                        demo_value(base["relative_humidity"], 1.6, epoch, seed + 1.0))
+                    for key in ("temperature_setpoint", "relative_humidity_setpoint"):
+                        if key in base:
+                            self._remember(point["name"], key, epoch, float(base[key]))
 
     def get(self, point: str, quantity: str, since: float) -> tuple[list[float], list[float]]:
         with self.lock:
@@ -569,6 +592,7 @@ class Poller(threading.Thread):
         super().__init__(daemon=True)
         self.point, self.store, self.events, self.stop_event = point, store, events, stop
         self.last_error = ""
+        self.info: dict[str, str] = {}          # status texts, such as the F4T profile state
 
     def run(self) -> None:
         interval = max(2.0, float(self.point.get("interval_s", 30)))
@@ -579,7 +603,9 @@ class Poller(threading.Thread):
             try:
                 if driver is None:
                     raise ValueError(f"unknown driver '{self.point.get('driver')}'")
-                readings = [r for r in driver(self.point) if r[0] == sensor]
+                raw = driver(self.point)
+                self.info = {q[1:]: str(v) for _s, q, v in raw if q.startswith("_")}
+                readings = [r for r in raw if r[0] == sensor and not r[1].startswith("_")]
                 if not readings:
                     raise OSError(f"device answered but has no '{sensor}'")
                 self.store.record(self.point, readings)
@@ -685,25 +711,324 @@ def point_status(point: dict, store: Store, error: str) -> tuple[str, str, str]:
 
 
 # ---------------------------------------------------------------------------
+#  Settings: reading the settings window's fields and writing the file.
+#  Plain functions, so they can be tested without a window.
+# ---------------------------------------------------------------------------
+
+DRIVER_LABELS = {
+    "quattro": "Chamber with Synergy Quattro controller",
+    "f4t": "Chamber with Watlow F4T controller",
+    "ithx": "Room sensor, Omega iTHX-SD",
+    "vaisala": "Vaisala probe on its USB adapter",
+    "demo": "Simulated (for trying things out)",
+}
+DEFAULT_PORTS = {"quattro": 5000, "f4t": 5025, "ithx": 2000}
+NETWORK_DRIVERS = ("quattro", "f4t", "ithx")
+SETPOINT_DRIVERS = ("quattro", "f4t")         # the controller reports its own setpoint
+QUANTITIES = ("temperature", "relative_humidity")
+
+
+def _number(text, what: str, low=None, high=None, integer: bool = False,
+            blank_ok: bool = False):
+    text = str(text if text is not None else "").strip()
+    if text == "":
+        if blank_ok:
+            return None
+        raise ValueError(f"{what} is empty")
+    try:
+        value = int(text) if integer else float(text.replace(",", "."))
+    except ValueError:
+        raise ValueError(f"{what} must be a {'whole ' if integer else ''}number") from None
+    if (low is not None and value < low) or (high is not None and value > high):
+        raise ValueError(f"{what} must be between {low:g} and {high:g}")
+    return value
+
+
+def form_from_point(point: dict) -> dict:
+    """The settings window's fields for one point, all as text."""
+    driver = point.get("driver", "quattro")
+    form = {
+        "name": point.get("name", ""),
+        "driver": driver,
+        "device": point.get("device", ""),
+        "activity": point.get("activity", ""),
+        "host": point.get("host", ""),
+        "port": str(point.get("port", DEFAULT_PORTS.get(driver, ""))),
+        "serial_port": point.get("serial_port", "usb"),
+        "interval_s": str(point.get("interval_s", 30)),
+        "optional": bool(point.get("optional", False)),
+        "decimals": str(point.get("decimals", 1)),
+    }
+    tolerances = point.get("tolerances") or {}
+    targets = point.get("targets") or {}
+    for quantity in QUANTITIES:
+        spec = targets.get(quantity) or {}
+        tol = spec.get("tolerance", tolerances.get(quantity, ""))
+        form["target_" + quantity] = "" if spec.get("target") is None else f"{spec['target']:g}"
+        form["tol_" + quantity] = "" if tol in ("", None) else f"{float(tol):g}"
+    return form
+
+
+def point_from_form(form: dict, original: Optional[dict] = None) -> dict:
+    """One point's settings from the window's fields. Settings the window does
+    not show are kept from the original. Raises ValueError with a message a
+    person can act on."""
+    point = json.loads(json.dumps(original or {}))
+    name = str(form.get("name", "")).strip()
+    if not name:
+        raise ValueError("Every point needs a name")
+    driver = form.get("driver", "")
+    if driver not in DRIVER_LABELS:
+        raise ValueError(f"{name}: choose the kind of device")
+    point["name"] = name
+    point["driver"] = driver
+    for key in ("device", "activity"):
+        text = str(form.get(key, "")).strip()
+        if text:
+            point[key] = text
+        else:
+            point.pop(key, None)
+    point["interval_s"] = _number(form.get("interval_s"), f"{name}: read every", 5, 3600,
+                                  integer=True)
+    if driver in NETWORK_DRIVERS:
+        host = str(form.get("host", "")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]*", host):
+            raise ValueError(f"{name}: the address is missing or not valid")
+        point["host"] = host
+        point["port"] = _number(form.get("port") or DEFAULT_PORTS[driver], f"{name}: port",
+                                1, 65535, integer=True)
+    else:
+        point.pop("host", None)
+        point.pop("port", None)
+    if driver == "vaisala":
+        point["serial_port"] = str(form.get("serial_port", "")).strip() or "usb"
+    else:
+        point.pop("serial_port", None)
+
+    label = {"temperature": "temperature", "relative_humidity": "humidity"}
+    if driver in SETPOINT_DRIVERS:
+        tolerances = {}
+        for quantity in QUANTITIES:
+            tol = _number(form.get("tol_" + quantity), f"{name}: {label[quantity]} tolerance",
+                          0, 100, blank_ok=True)
+            if tol is not None:
+                tolerances[quantity] = tol
+        point.pop("targets", None)
+        if tolerances:
+            point["tolerances"] = tolerances
+        else:
+            point.pop("tolerances", None)
+    else:
+        targets = {}
+        for quantity in QUANTITIES:
+            target = _number(form.get("target_" + quantity), f"{name}: {label[quantity]} target",
+                             -100, 300, blank_ok=True)
+            tol = _number(form.get("tol_" + quantity), f"{name}: {label[quantity]} tolerance",
+                          0, 100, blank_ok=True)
+            if (target is None) != (tol is None):
+                raise ValueError(f"{name}: give both a {label[quantity]} target and a "
+                                 f"tolerance, or neither")
+            if target is not None:
+                targets[quantity] = {"target": target, "tolerance": tol}
+        point.pop("tolerances", None)
+        if targets:
+            point["targets"] = targets
+        else:
+            point.pop("targets", None)
+
+    if form.get("optional"):
+        point["optional"] = True
+    else:
+        point.pop("optional", None)
+    decimals = _number(form.get("decimals") or 1, f"{name}: decimals", 0, 3, integer=True)
+    if decimals == 1:
+        point.pop("decimals", None)
+    else:
+        point["decimals"] = decimals
+    return point
+
+
+def check_points(points: list[dict]) -> None:
+    names = [p["name"].casefold() for p in points]
+    for name in names:
+        if names.count(name) > 1:
+            raise ValueError(f'Two points are called "{name}". Names must differ, '
+                             'because the data files use them.')
+
+
+def save_config(path: Path, config: dict) -> None:
+    """Write the settings file, keeping the previous one as .bak."""
+    text = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    if path.exists():
+        shutil.copyfile(path, path.with_name(path.name + ".bak"))
+    temp = path.with_name(path.name + ".part")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, path)
+
+
+def describe_readings(readings: list) -> str:
+    """One line for the settings window's "Test reading" button."""
+    values = {q: v for _s, q, v in readings}
+    parts = []
+    if "temperature" in values:
+        parts.append(f"{values['temperature']:.2f} °C")
+    if "relative_humidity" in values:
+        parts.append(f"{values['relative_humidity']:.1f} %")
+    setpoints = [f"{values[q]:g}" for q in ("temperature_setpoint", "relative_humidity_setpoint")
+                 if q in values]
+    if setpoints:
+        parts.append("setpoint " + " / ".join(setpoints))
+    if "_profile" in values:
+        parts.append(f"profile {values['_profile']}")
+    return "  ·  ".join(parts) if parts else "answered, but with no values"
+
+
+# ---------------------------------------------------------------------------
+#  What the display says about a point
+# ---------------------------------------------------------------------------
+
+PROFILE_WORDS = {"RUNNING": "Profile running", "RUN": "Profile running",
+                 "HOLD": "Profile on hold", "PAUSE": "Profile paused",
+                 "PAUSED": "Profile paused", "WAIT": "Profile waiting"}
+
+
+def status_headline(kind: str, label: str) -> str:
+    if kind == "good":
+        return "IN RANGE" if label == "In range" else "READING"
+    if kind == "critical" and label.startswith("No data yet"):
+        return "NOT READING"
+    if kind == "idle":
+        return "NOT CONNECTED"
+    return label.upper()
+
+
+def overall_summary(kinds: list[str]) -> tuple[str, str, str]:
+    """(kind, text, extra) for the banner at the top of the window."""
+    active = [k for k in kinds if k != "idle"]
+    idle = len(kinds) - len(active)
+    bad, warn = active.count("critical"), active.count("warning")
+    if not kinds:
+        return "idle", "NO POINTS SET UP", ""
+    if bad:
+        kind, text = "critical", f"{bad} NOT READING" + (f"  ·  {warn} OUT OF RANGE" if warn else "")
+    elif warn:
+        kind, text = "warning", f"{warn} OUT OF RANGE"
+    elif active:
+        kind, text = "good", "ALL NORMAL" if len(active) == 1 else f"ALL {len(active)} NORMAL"
+    else:
+        kind, text = "idle", "NOTHING CONNECTED"
+    extra = f"{idle} not connected" if idle and active else ""
+    return kind, text, extra
+
+
+def describe_activity(point: dict, info: dict) -> str:
+    parts = [str(point.get("activity", "")).strip()]
+    state = str(info.get("profile", "")).strip().upper()
+    if state:
+        parts.append(PROFILE_WORDS.get(state.split()[0], ""))
+    return "  ·  ".join(p for p in parts if p)
+
+
+def band_segments(point: dict, store: "Store", quantity: str, since: float,
+                  now: float) -> list[tuple[float, float, float, float]]:
+    """(start, end, low, high) pieces of the allowed band, following the setpoint."""
+    spec = (point.get("targets") or {}).get(quantity)
+    if spec:
+        target, tol = float(spec["target"]), float(spec["tolerance"])
+        return [(since, now, target - tol, target + tol)]
+    tol = (point.get("tolerances") or {}).get(quantity)
+    if tol is None:
+        return []
+    tol = float(tol)
+    times, values = store.get(point["name"], quantity + "_setpoint", 0)
+    if not times:
+        return []
+    first = max(0, bisect_right(times, since) - 1)
+    end_of_data = min(now, times[-1] + 3 * float(point.get("interval_s", 30)) + 60)
+    segments = []
+    start, current = max(times[first], since), values[first]
+    for epoch, value in zip(times[first + 1:], values[first + 1:]):
+        if value != current:
+            segments.append((start, epoch, current - tol, current + tol))
+            start, current = epoch, value
+    segments.append((start, end_of_data, current - tol, current + tol))
+    return [s for s in segments if s[1] > since]
+
+
+def in_range_share(point: dict, store: "Store", hours: float = 24.0) -> Optional[float]:
+    """Share of readings in the last hours that were inside the band (the worse
+    of temperature and humidity), or None when nothing is checked."""
+    since = time.time() - hours * 3600
+    worst = None
+    for quantity in QUANTITIES:
+        times, values = store.get(point["name"], quantity, since)
+        if not times:
+            continue
+        spec = (point.get("targets") or {}).get(quantity)
+        if spec:
+            fixed, tol = float(spec["target"]), float(spec["tolerance"])
+            sp_times, sp_values = [], []
+        else:
+            tol = (point.get("tolerances") or {}).get(quantity)
+            sp_times, sp_values = store.get(point["name"], quantity + "_setpoint", 0)
+            if tol is None or not sp_times:
+                continue
+            fixed, tol = None, float(tol)
+        inside = counted = 0
+        for epoch, value in zip(times, values):
+            if fixed is None:
+                index = bisect_right(sp_times, epoch) - 1
+                if index < 0:
+                    continue
+                target = sp_values[index]
+            else:
+                target = fixed
+            counted += 1
+            inside += abs(value - target) <= tol + 1e-9
+        if counted:
+            share = inside / counted
+            worst = share if worst is None else min(worst, share)
+    return worst
+
+
+def ago(epoch: float) -> str:
+    seconds = max(0, int(time.time() - epoch))
+    if seconds < 90:
+        return f"{seconds} s ago"
+    if seconds < 90 * 60:
+        return f"{seconds // 60} min ago"
+    return f"at {datetime.fromtimestamp(epoch):%H:%M}"
+
+
+# ---------------------------------------------------------------------------
 #  Window
 # ---------------------------------------------------------------------------
 
-SURFACE = "#ffffff"
-APP_BG = "#f4f4f2"
-TEXT = "#191919"
-TEXT_MUTED = "#666666"
-HAIRLINE = "#e7e7e7"
+APP_BG = "#121212"
+SURFACE = "#1c1c1c"
+SURFACE_2 = "#272727"
+HAIRLINE = "#333333"
+BAND = "#2b2b2b"
+TEXT = "#efefef"
+TEXT_MUTED = "#9c9c9c"
 STATUS_COLOR = {"good": "#0aac23", "warning": "#fbb315", "critical": "#dc3c3d",
-                "idle": "#8a8a8a"}
-SERIES = {"temperature": "#f47230", "relative_humidity": "#257de0"}
+                "idle": "#6f6f6f"}
+ON_STATUS = {"good": "#0f0f0f", "warning": "#0f0f0f", "critical": "#ffffff",
+             "idle": "#ffffff"}
+SERIES = {"temperature": "#e76624", "relative_humidity": "#338ced"}
 CHART_TITLE = {"temperature": "Temperature (°C)",
                "relative_humidity": "Relative humidity (%)"}
+QUANTITY_NAME = {"temperature": "Temperature", "relative_humidity": "Humidity"}
+UNIT_SHORT = {"temperature": "°C", "relative_humidity": "%"}
 MIN_SPAN = {"temperature": 2.0, "relative_humidity": 6.0}
 
 
 def run_window(config: dict, store: Store, pollers: list[Poller],
                syncer: Optional[Syncer], events: "queue.Queue", demo: bool,
-               exit_after: float = 0.0) -> bool:
+               exit_after: float = 0.0, config_path: Optional[Path] = None,
+               start_view: str = "overview") -> str:
+    """Show the display. Returns "closed", "restart" (settings were saved) or
+    "failed" (an error during a self-test)."""
     import tkinter as tk
     from tkinter import font as tkfont
 
@@ -714,76 +1039,415 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
     from matplotlib.figure import Figure
 
     points = config["points"]
-    state = {"selected": 0, "hours": int(config.get("default_hours", 24)),
-             "dirty": True, "last_draw": 0.0, "hover": None}
+    state = {"view": "overview", "selected": 0, "hours": int(config.get("default_hours", 24)),
+             "dirty": True, "last_draw": 0.0, "last_input": time.time(),
+             "result": "closed", "shares": {}, "shares_at": 0.0}
+    tile_hours = float(config.get("tile_hours", 24))
+    back_after = float(config.get("overview_after_min", 3)) * 60
+    statuses: list[tuple[str, str, str]] = [("idle", "", "") for _ in points]
 
     root = tk.Tk()
     root.title(config.get("title", "Lab Environment Monitor"))
     root.configure(bg=APP_BG)
-    root.geometry("1180x760")
-    root.minsize(900, 600)
+    screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{max(900, min(1440, screen_w - 60))}x{max(600, min(900, screen_h - 90))}")
+    root.minsize(860, 560)
     if config.get("fullscreen"):
         root.attributes("-fullscreen", True)
     root.bind("<F11>", lambda _e: root.attributes(
         "-fullscreen", not root.attributes("-fullscreen")))
-    root.bind("<Escape>", lambda _e: root.attributes("-fullscreen", False))
 
-    family = tkfont.nametofont("TkDefaultFont").actual("family")
+    available = set(tkfont.families(root))
+    family = next((f for f in ("Segoe UI", "Helvetica Neue", "SF Pro Text", "Inter",
+                               "Roboto", "DejaVu Sans", "Liberation Sans") if f in available),
+                  tkfont.nametofont("TkDefaultFont").actual("family"))
+    fonts: dict = {}
 
-    def font(size: int, bold: bool = False):
-        return (family, size, "bold") if bold else (family, size)
+    def font(px: float, bold: bool = False):
+        key = (max(7, int(px)), bold)
+        if key not in fonts:
+            fonts[key] = tkfont.Font(root, family=family, size=-key[0],
+                                     weight="bold" if bold else "normal")
+        return fonts[key]
 
-    # ---- header ----------------------------------------------------------
+    def fit(text: str, px: float, bold: bool, width: float, min_px: float = 10):
+        """Largest font up to px that fits the width; shorten the text if needed."""
+        px = int(px)
+        while px > min_px and font(px, bold).measure(text) > width:
+            px = max(int(min_px), int(px * 0.92))
+        chosen = font(px, bold)
+        if chosen.measure(text) > width:
+            while len(text) > 1 and chosen.measure(text + "…") > width:
+                text = text[:-1]
+            text = text.rstrip() + "…"
+        return chosen, text
+
+    def round_rect(canvas, x0, y0, x1, y1, r, **kw):
+        r = max(0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+               x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return canvas.create_polygon(pts, smooth=True, **kw)
+
+    def top_rect(canvas, x0, y0, x1, y1, r, **kw):
+        """Rounded at the top only, for a tile's status band."""
+        r = max(0, min(r, (x1 - x0) / 2, (y1 - y0)))
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1, x1, y1, x0, y1, x0, y1,
+               x0, y0 + r, x0, y0]
+        return canvas.create_polygon(pts, smooth=True, **kw)
+
+    def draw_icon(canvas, x, y, size, kind, color, hole):
+        """Shape carries the meaning as well as colour: circle = fine,
+        triangle = out of range, crossed square = no data, ring = not connected."""
+        s = size
+        if kind == "good":
+            canvas.create_oval(x, y, x + s, y + s, fill=color, outline=color)
+        elif kind == "warning":
+            canvas.create_polygon(x + s / 2, y, x + s, y + s, x, y + s, fill=color, outline=color)
+        elif kind == "idle":
+            w = max(2, s / 7)
+            canvas.create_oval(x + w / 2, y + w / 2, x + s - w / 2, y + s - w / 2,
+                               outline=color, width=w)
+        else:
+            canvas.create_rectangle(x, y, x + s, y + s, fill=color, outline=color)
+            m, w = s * 0.27, max(2, s / 7)
+            canvas.create_line(x + m, y + m, x + s - m, y + s - m, fill=hole, width=w)
+            canvas.create_line(x + s - m, y + m, x + m, y + s - m, fill=hole, width=w)
+
+    # ---- header ------------------------------------------------------------
     header = tk.Frame(root, bg=APP_BG)
-    header.pack(fill="x", padx=20, pady=(14, 6))
-    title_text = config.get("title", "Lab Environment Monitor")
-    tk.Label(header, text=title_text, bg=APP_BG, fg=TEXT, font=font(18, True)).pack(side="left")
-    subtitle = "DEMO: simulated data, nothing is being measured" if demo else f"This PC: {pc_name()}"
-    tk.Label(header, text="   " + subtitle, bg=APP_BG,
-             fg=STATUS_COLOR["critical"] if demo else TEXT_MUTED,
-             font=font(11, demo)).pack(side="left", pady=(6, 0))
-    clock = tk.Label(header, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(12))
-    clock.pack(side="right")
+    header.pack(fill="x", padx=24, pady=(16, 10))
+    title_label = tk.Label(header, text=config.get("title", "Lab Environment Monitor"),
+                           bg=APP_BG, fg=TEXT, font=font(30, True))
+    title_label.pack(side="left")
+    tk.Label(header, text="DEMO" if demo else pc_name(), bg=APP_BG, fg=TEXT_MUTED,
+             font=font(16)).pack(side="left", padx=(16, 0), pady=(10, 0))
+    settings_button = tk.Label(header, text="Settings", bg=SURFACE_2, fg=TEXT, font=font(16),
+                               padx=16, pady=7, cursor="hand2")
+    settings_button.pack(side="right", padx=(18, 0))
+    clock = tk.Label(header, text="", bg=APP_BG, fg=TEXT, font=font(22))
+    clock.pack(side="right", padx=(22, 0))
+    pill = tk.Canvas(header, height=48, width=320, bg=APP_BG, highlightthickness=0)
+    pill.pack(side="right")
 
-    # ---- cards -----------------------------------------------------------
-    cards_frame = tk.Frame(root, bg=APP_BG)
-    cards_frame.pack(fill="x", padx=14)
-    cards = []
+    notice_text = str(config.get("notice") or "").strip()
+    if notice_text:
+        notice = tk.Frame(root, bg=SURFACE_2)
+        notice.pack(fill="x", padx=24, pady=(0, 10))
+        tk.Frame(notice, bg=SERIES["relative_humidity"], width=6).pack(side="left", fill="y")
+        notice_label = tk.Label(notice, text=notice_text, bg=SURFACE_2, fg=TEXT, font=font(20),
+                                anchor="w", justify="left", padx=16, pady=10)
+        notice_label.pack(side="left", fill="x", expand=True)
+        notice.bind("<Configure>", lambda e: notice_label.config(wraplength=max(200, e.width - 60)))
 
-    def select(index: int) -> None:
-        state["selected"] = index
-        state["dirty"] = True
-        refresh()
-
-    for index, point in enumerate(points):
-        card = tk.Frame(cards_frame, bg=SURFACE, highlightthickness=2,
-                        highlightbackground=HAIRLINE, cursor="hand2")
-        card.grid(row=0, column=index, sticky="nsew", padx=6, pady=6)
-        cards_frame.columnconfigure(index, weight=1, uniform="cards")
-        name = tk.Label(card, text=point["name"], bg=SURFACE, fg=TEXT, font=font(13, True), anchor="w")
-        name.pack(fill="x", padx=14, pady=(10, 0))
-        status_row = tk.Frame(card, bg=SURFACE)
-        status_row.pack(fill="x", padx=14)
-        icon = tk.Canvas(status_row, width=16, height=16, bg=SURFACE, highlightthickness=0)
-        icon.pack(side="left")
-        status = tk.Label(status_row, text="", bg=SURFACE, fg=TEXT, font=font(11, True), anchor="w")
-        status.pack(side="left", padx=(4, 0))
-        values = tk.Frame(card, bg=SURFACE)
-        values.pack(fill="x", padx=14, pady=(4, 0))
-        temp = tk.Label(values, text="--", bg=SURFACE, fg=TEXT, font=font(30, True))
-        temp.pack(side="left")
-        rh = tk.Label(values, text="", bg=SURFACE, fg=TEXT, font=font(30, True))
-        rh.pack(side="left", padx=(22, 0))
-        detail = tk.Label(card, text="", bg=SURFACE, fg=TEXT_MUTED, font=font(10), anchor="w")
-        detail.pack(fill="x", padx=14, pady=(0, 10))
-        for widget in (card, name, status_row, icon, status, values, temp, rh, detail):
-            widget.bind("<Button-1>", lambda _e, i=index: select(i))
-        cards.append({"frame": card, "icon": icon, "status": status, "temp": temp,
-                      "rh": rh, "detail": detail})
-
-    # ---- footer ----------------------------------------------------------
+    # ---- footer ------------------------------------------------------------
     footer = tk.Frame(root, bg=APP_BG)
-    footer.pack(side="bottom", fill="x", padx=20, pady=(0, 12))
+    footer.pack(side="bottom", fill="x", padx=24, pady=(2, 12))
+    save_label = tk.Label(footer, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(13))
+    save_label.pack(side="left")
+    hint_label = tk.Label(footer, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(13))
+    hint_label.pack(side="right")
+
+    body = tk.Frame(root, bg=APP_BG)
+    body.pack(fill="both", expand=True, padx=16)
+
+    # ---- overview: one tile per point --------------------------------------
+    overview = tk.Frame(body, bg=APP_BG)
+    count = len(points)
+    columns = {1: 1, 2: 2, 3: 3, 4: 2}.get(count, 3 if count <= 6 else 4)
+    rows = max(1, math.ceil(count / columns))
+    tiles = []
+    for index in range(count):
+        tile = tk.Canvas(overview, bg=APP_BG, highlightthickness=0, cursor="hand2")
+        tile.grid(row=index // columns, column=index % columns, sticky="nsew", padx=8, pady=8)
+        tile.bind("<Button-1>", lambda _e, i=index: show_detail(i))
+        tile.bind("<Configure>", lambda _e, i=index: draw_tile(i))
+        tiles.append(tile)
+    for column in range(columns):
+        overview.columnconfigure(column, weight=1, uniform="col")
+    for row in range(rows):
+        overview.rowconfigure(row, weight=1, uniform="row")
+    if not points:
+        tk.Label(overview, text="No measurement points yet.\nOpen Settings to add one.",
+                 bg=APP_BG, fg=TEXT_MUTED, font=font(24)).grid(row=0, column=0, pady=120)
+        overview.columnconfigure(0, weight=1)
+
+    def quantities_for(point: dict) -> list[str]:
+        """Temperature always; humidity when the device has reported it, or
+        before the first reading when the kind of device measures it."""
+        name = point["name"]
+        if store.latest(name, "relative_humidity") is not None:
+            return ["temperature", "relative_humidity"]
+        if store.latest(name, "temperature") is None and (
+                point.get("driver") in NETWORK_DRIVERS
+                or "relative_humidity" in (point.get("demo") or {})):
+            return ["temperature", "relative_humidity"]
+        return ["temperature"]
+
+    def band_note(point: dict, quantity: str) -> str:
+        spec = (point.get("targets") or {}).get(quantity)
+        if spec:
+            return f"target {float(spec['target']):g} ± {float(spec['tolerance']):g}"
+        setpoint = store.latest(point["name"], quantity + "_setpoint")
+        if setpoint is None:
+            return ""
+        tol = (point.get("tolerances") or {}).get(quantity)
+        return f"set {setpoint[1]:g}" + (f" ± {float(tol):g}" if tol is not None else "")
+
+    def quantity_outside(point: dict, quantity: str) -> bool:
+        band = target_band(point, store, quantity)
+        current = store.latest(point["name"], quantity)
+        return bool(band and band[1] is not None and current
+                    and abs(current[1] - band[0]) > band[1])
+
+    def draw_spark(canvas, x0, y0, x1, y1, point, quantity, label_px):
+        now = time.time()
+        since = now - tile_hours * 3600
+        times, values = store.get(point["name"], quantity, since)
+        segments = band_segments(point, store, quantity, since, now)
+        unit = UNIT_SHORT[quantity]
+        label_font = font(label_px)
+        if times:
+            low_v, high_v = min(values), max(values)
+            dec = point_decimals(point) if quantity == "temperature" else 1
+            label = f"{QUANTITY_NAME[quantity]}, {tile_hours:g} h:  {low_v:.{dec}f} to {high_v:.{dec}f} {unit}"
+        else:
+            label = f"{QUANTITY_NAME[quantity]}: no readings in {tile_hours:g} h"
+        canvas.create_text(x0, y0, text=label, font=label_font, fill=TEXT_MUTED, anchor="nw")
+        y0 += label_font.metrics("linespace") + 4
+        if y1 - y0 < 12:
+            return
+        canvas.create_line(x0, y1, x1, y1, fill=HAIRLINE)
+        bounds = list(values) + [s[2] for s in segments] + [s[3] for s in segments]
+        if not bounds:
+            return
+        low, high = min(bounds), max(bounds)
+        pad = max((MIN_SPAN[quantity] - (high - low)) / 2.0, (high - low) * 0.12, 0.1)
+        low, high = low - pad, high + pad
+
+        def X(epoch):
+            return x0 + (epoch - since) / (now - since) * (x1 - x0)
+
+        def Y(value):
+            return y1 - (value - low) / (high - low) * (y1 - y0)
+
+        for start, end, band_low, band_high in segments:
+            canvas.create_rectangle(X(max(start, since)), Y(band_high), X(end), Y(band_low),
+                                    fill=BAND, outline="")
+        if not times:
+            return
+        step = max(1, len(times) // max(1, int(x1 - x0)))
+        gap = max(3 * float(point.get("interval_s", 30)), 90.0) * step
+        line, previous = [], None
+        color = SERIES[quantity]
+        for epoch, value in zip(times[::step], values[::step]):
+            if previous is not None and epoch - previous > gap:
+                if len(line) >= 4:
+                    canvas.create_line(*line, fill=color, width=2, capstyle="round",
+                                       joinstyle="round")
+                line = []
+            line += [X(epoch), Y(value)]
+            previous = epoch
+        line += [X(times[-1]), Y(values[-1])]
+        if len(line) >= 4:
+            canvas.create_line(*line, fill=color, width=2, capstyle="round", joinstyle="round")
+        lx, ly = X(times[-1]), Y(values[-1])
+        canvas.create_oval(lx - 4, ly - 4, lx + 4, ly + 4, fill=color, outline=SURFACE, width=2)
+
+    def draw_tile(index: int) -> None:
+        canvas = tiles[index]
+        W, H = canvas.winfo_width(), canvas.winfo_height()
+        if W < 80 or H < 80:
+            return
+        canvas.delete("all")
+        point = points[index]
+        name = point["name"]
+        kind, _icon, label = statuses[index]
+        color = STATUS_COLOR[kind]
+        alert = kind in ("warning", "critical")
+        pad = max(16, int(min(W, H) * 0.055))
+        round_rect(canvas, 2, 2, W - 2, H - 2, 18, fill=SURFACE,
+                   outline=color if alert else HAIRLINE, width=4 if alert else 1)
+
+        # status band: filled when something is wrong, so it shows across a room
+        band_h = max(38, int(H * 0.12))
+        if alert:
+            top_rect(canvas, 2, 2, W - 2, band_h, 18, fill=color, outline=color)
+            ink = ON_STATUS[kind]
+        else:
+            if kind == "good":
+                top_rect(canvas, 2, 2, W - 2, 8, 18, fill=color, outline=color)
+            ink = TEXT if kind == "good" else TEXT_MUTED
+        icon = int(band_h * 0.42)
+        draw_icon(canvas, pad, (band_h - icon) / 2 + 2, icon, kind, ink if alert else color,
+                  hole=color if alert else SURFACE)
+        head_font, head = fit(status_headline(kind, label), band_h * 0.42, True,
+                              W - 2 * pad - icon - 12)
+        canvas.create_text(pad + icon + 12, band_h / 2 + 2, text=head, font=head_font,
+                           fill=ink, anchor="w")
+
+        # name and what is going on
+        y = band_h + pad * 0.7
+        name_px = max(16, min(int(H * 0.08), 44))
+        name_font, name_text = fit(name, name_px, True, W - 2 * pad)
+        canvas.create_text(pad, y, text=name_text, font=name_font, fill=TEXT, anchor="nw")
+        y += name_font.metrics("linespace")
+        activity = describe_activity(point, pollers[index].info)
+        if activity:
+            act_font, act_text = fit(activity, name_px * 0.6, False, W - 2 * pad)
+            canvas.create_text(pad, y + 2, text=act_text, font=act_font, fill=TEXT_MUTED,
+                               anchor="nw")
+            y += act_font.metrics("linespace") + 2
+
+        footer_h = max(22, int(H * 0.07))
+        sparks = H >= 330
+        spark_h = int(H * 0.30) if sparks else 0
+        values_top = y + pad * 0.5
+        values_bottom = H - pad * 0.6 - footer_h - spark_h - (pad * 0.4 if sparks else 0)
+
+        # big numbers
+        shown = quantities_for(point)
+        stale = kind in ("critical", "idle")
+        column_w = (W - 2 * pad) / len(shown)
+        caption_px = max(12, min(int(H * 0.042), 22))
+        caption_font = font(caption_px)
+        latest_temp = store.latest(name, "temperature")
+        if latest_temp is None:
+            message = "--" if kind == "idle" else "No reading"
+            detail = ("Plug it in to read it" if kind == "idle"
+                      else pollers[index].last_error or "waiting for the first reading")
+            big_font, message = fit(message, min(values_bottom - values_top, H * 0.16) * 0.8,
+                                    True, W - 2 * pad)
+            canvas.create_text(pad, values_top, text=message, font=big_font, fill=TEXT_MUTED,
+                               anchor="nw")
+            if detail:
+                detail = detail[0].upper() + detail[1:]
+                d_font, detail = fit(detail, caption_px, False, W - 2 * pad)
+                canvas.create_text(pad, values_top + big_font.metrics("linespace"),
+                                   text=detail, font=d_font, fill=TEXT_MUTED, anchor="nw")
+        else:
+            texts = []
+            for quantity in shown:
+                latest = store.latest(name, quantity)
+                dec = point_decimals(point) if quantity == "temperature" else 1
+                texts.append(f"{latest[1]:.{dec}f}" if latest else "--")
+            cap_h = caption_font.metrics("linespace")
+            space = max(24, values_bottom - values_top)
+
+            def largest(px: float, width: float) -> float:
+                """Largest number size up to px that fits every value in the width."""
+                while px > 18 and any(
+                        font(px, True).measure(t) + font(px * 0.42, True).measure(UNIT_SHORT[q])
+                        + 10 > width - 12 for t, q in zip(texts, shown)):
+                    px *= 0.94
+                return px
+
+            # numbers side by side, or one above the other when that lets them be bigger
+            side_px = largest(min((space - cap_h) * 1.15, H * 0.24), column_w)
+            places = [(pad + n * column_w, values_top, column_w) for n in range(len(shown))]
+            value_px = side_px
+            if len(shown) == 2:
+                row_h = space / 2
+                stacked_px = largest(min((row_h - cap_h) * 1.1, H * 0.2), W - 2 * pad)
+                if stacked_px >= side_px:
+                    value_px = stacked_px
+                    places = [(pad, values_top + n * row_h, W - 2 * pad) for n in range(2)]
+            value_font, unit_font = font(value_px, True), font(value_px * 0.42, True)
+            ascent = value_font.metrics("ascent")
+            captions = []
+            for quantity in shown:
+                note = band_note(point, quantity)
+                captions.append(QUANTITY_NAME[quantity] + (f"  ·  {note}" if note else ""))
+            # one caption size for every number on the tile
+            cap_px = caption_px
+            while cap_px > 11 and any(font(cap_px).measure(c) + caption_px * 1.8 > w - 12
+                                      for c, (_x, _y, w) in zip(captions, places)):
+                cap_px -= 1
+            for (x, top, width), quantity, text, caption in zip(places, shown, texts, captions):
+                fill = TEXT_MUTED if stale else TEXT
+                y0 = top - value_px * 0.12
+                canvas.create_text(x, y0, text=text, font=value_font, fill=fill, anchor="nw")
+                canvas.create_text(x + value_font.measure(text) + 6, y0 + ascent * 0.18,
+                                   text=UNIT_SHORT[quantity], font=unit_font, fill=fill,
+                                   anchor="nw")
+                cy = y0 + value_font.metrics("linespace") * 0.92
+                cx = x
+                if quantity_outside(point, quantity) and not stale:
+                    tri = caption_px * 0.9
+                    draw_icon(canvas, cx, cy + (cap_h - tri) / 2, tri, "warning",
+                              STATUS_COLOR["warning"], SURFACE)
+                    cx += tri + 8
+                c_font, caption = fit(caption, cap_px, False, width - (cx - x) - 12)
+                canvas.create_text(cx, cy, text=caption, font=c_font, fill=TEXT_MUTED,
+                                   anchor="nw")
+
+        # trend lines for the last hours, with the allowed band shaded
+        if sparks:
+            with_data = [q for q in shown if store.get(name, q, time.time() - tile_hours * 3600)[0]]
+            spark_quantities = with_data or shown
+            top = H - pad * 0.6 - footer_h - spark_h
+            gap = pad * 0.5
+            each = (spark_h - gap * (len(spark_quantities) - 1)) / len(spark_quantities)
+            for n, quantity in enumerate(spark_quantities):
+                y0 = top + n * (each + gap)
+                draw_spark(canvas, pad, y0, W - pad, y0 + each - 4, point, quantity,
+                           max(11, min(int(H * 0.034), 17)))
+
+        # footer: freshness and how much of the period was in range
+        foot_font = font(max(12, min(int(H * 0.036), 18)))
+        fy = H - pad * 0.6 - footer_h / 2
+        share = state["shares"].get(name)
+        right = f"In range {share * 100:.0f}% of {tile_hours:g} h" if share is not None else ""
+        right_w = foot_font.measure(right) + (20 if right else 0)
+        if right:
+            canvas.create_text(W - pad, fy, text=right, font=foot_font,
+                               fill=TEXT if share >= 0.995 else TEXT_MUTED, anchor="e")
+        left_parts = []
+        if latest_temp is not None:
+            left_parts.append(f"Updated {ago(latest_temp[0])}")
+        if point.get("device"):
+            left_parts.append(point["device"])
+        foot_px = -int(foot_font.cget("size"))
+        room = W - 2 * pad - right_w
+        while len(left_parts) > 1 and foot_font.measure("  ·  ".join(left_parts)) > room:
+            left_parts.pop()          # drop the device name before cutting text short
+        left_font, left = fit("  ·  ".join(left_parts), foot_px, False, room, min_px=foot_px)
+        canvas.create_text(pad, fy, text=left, font=left_font, fill=TEXT_MUTED, anchor="w")
+
+    def draw_pill() -> None:
+        kind, text, extra = overall_summary([s[0] for s in statuses])
+        pill.delete("all")
+        text_font, extra_font = font(21, True), font(16)
+        h = 48
+        w = 18 + 20 + 12 + text_font.measure(text) + 20
+        extra_w = extra_font.measure(extra) + 18 if extra else 0
+        pill.config(width=w + extra_w, height=h)
+        round_rect(pill, 1, 1, w - 1, h - 1, 22, fill=STATUS_COLOR[kind],
+                   outline=STATUS_COLOR[kind])
+        draw_icon(pill, 18, (h - 20) / 2, 20, kind, ON_STATUS[kind], STATUS_COLOR[kind])
+        pill.create_text(18 + 20 + 12, h / 2, text=text, font=text_font, fill=ON_STATUS[kind],
+                         anchor="w")
+        if extra:
+            pill.create_text(w + 14, h / 2, text=extra, font=extra_font, fill=TEXT_MUTED,
+                             anchor="w")
+
+    # ---- detail: the full chart for one point ------------------------------
+    detail = tk.Frame(body, bg=APP_BG)
+    detail_top = tk.Frame(detail, bg=APP_BG)
+    detail_top.pack(fill="x", padx=8, pady=(4, 10))
+    back_button = tk.Label(detail_top, text="‹  All points", bg=SURFACE_2, fg=TEXT,
+                           font=font(16), padx=16, pady=7, cursor="hand2")
+    back_button.pack(side="left")
+    back_button.bind("<Button-1>", lambda _e: show_overview())
+    detail_name = tk.Label(detail_top, text="", bg=APP_BG, fg=TEXT, font=font(26, True))
+    detail_name.pack(side="left", padx=(20, 14))
+    detail_status = tk.Canvas(detail_top, height=40, width=300, bg=APP_BG, highlightthickness=0)
+    detail_status.pack(side="left")
+    detail_values = tk.Label(detail_top, text="", bg=APP_BG, fg=TEXT, font=font(26, True))
+    detail_values.pack(side="right")
+    detail_activity = tk.Label(detail, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(15),
+                               anchor="w")
+    detail_foot = tk.Frame(detail, bg=APP_BG)
+    detail_foot.pack(side="bottom", fill="x", padx=8, pady=(8, 2))
     buttons = {}
 
     def set_hours(hours: int) -> None:
@@ -792,30 +1456,26 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         refresh()
 
     for hours in (1, 24, 48):
-        # A clickable label rather than a native button, so the selected state
-        # looks the same on Windows and macOS.
-        button = tk.Label(footer, text=f"Last {hours} h", font=font(11), padx=14, pady=5,
-                          cursor="hand2", highlightthickness=1, highlightbackground=HAIRLINE)
+        # labels rather than native buttons, so the selected one looks the same everywhere
+        button = tk.Label(detail_foot, text=f"Last {hours} h", font=font(15), padx=16, pady=6,
+                          cursor="hand2")
         button.bind("<Button-1>", lambda _e, h=hours: set_hours(h))
         button.pack(side="left", padx=(0, 8))
         buttons[hours] = button
-    readout = tk.Label(footer, text="Move the pointer over the chart to read a value",
-                       bg=APP_BG, fg=TEXT_MUTED, font=font(11))
-    readout.pack(side="left", padx=(12, 0))
-    sync_label = tk.Label(footer, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(10))
-    sync_label.pack(side="right")
-
-    # ---- chart -----------------------------------------------------------
-    chart_frame = tk.Frame(root, bg=SURFACE, highlightthickness=1, highlightbackground=HAIRLINE)
-    chart_frame.pack(fill="both", expand=True, padx=20, pady=(6, 6))
+    readout = tk.Label(detail_foot, text="", bg=APP_BG, fg=TEXT, font=font(15))
+    readout.pack(side="left", padx=(16, 0))
+    chart_frame = tk.Frame(detail, bg=SURFACE, highlightthickness=1, highlightbackground=HAIRLINE)
+    chart_frame.pack(fill="both", expand=True, padx=8)
     figure = Figure(figsize=(10, 5), dpi=100, facecolor=SURFACE)
     axes = {"temperature": figure.add_subplot(2, 1, 1)}
     axes["relative_humidity"] = figure.add_subplot(2, 1, 2, sharex=axes["temperature"])
-    figure.subplots_adjust(left=0.065, right=0.955, top=0.87, bottom=0.085, hspace=0.36)
+    figure.subplots_adjust(left=0.06, right=0.95, top=0.93, bottom=0.08, hspace=0.32)
     canvas = FigureCanvasTkAgg(figure, master=chart_frame)
-    canvas.get_tk_widget().pack(fill="both", expand=True, padx=4, pady=4)
+    canvas.get_tk_widget().configure(bg=SURFACE, highlightthickness=0)
+    canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=6)
+    readout_idle = ("Move the pointer over the chart to read a value.   "
+                    "Arrow keys: other points.   Esc: back")
 
-    # ---- drawing ---------------------------------------------------------
     def with_gaps(times: list[float], values: list[float], interval: float):
         """Break the line where readings are missing, so outages show as gaps."""
         xs, ys = [], []
@@ -835,7 +1495,6 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         now = time.time()
         since = now - state["hours"] * 3600
         interval = float(point.get("interval_s", 30))
-        targets = point.get("targets") or {}
         state["hover_lines"] = []
         for quantity, axis in axes.items():
             axis.clear()
@@ -843,38 +1502,38 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
             times, values = store.get(point["name"], quantity, since)
             color = SERIES[quantity]
             low_high = []
-            spec = targets.get(quantity)
             note = ""
+            for start, end, band_low, band_high in band_segments(point, store, quantity, since, now):
+                axis.fill_between([datetime.fromtimestamp(start), datetime.fromtimestamp(end)],
+                                  [band_low, band_low], [band_high, band_high],
+                                  color="#ffffff", alpha=0.07, lw=0)
+                low_high += [band_low, band_high]
+            spec = (point.get("targets") or {}).get(quantity)
             if spec:
                 target, tol = float(spec["target"]), float(spec["tolerance"])
-                axis.axhspan(target - tol, target + tol, color=TEXT, alpha=0.06, lw=0)
-                axis.axhline(target, color="#9a9a9a", lw=1, ls=(0, (4, 3)))
-                low_high += [target - tol, target + tol]
+                axis.axhline(target, color="#8a8a8a", lw=1, ls=(0, (4, 3)))
                 note = f"   target {target:g} ± {tol:g} (shaded)"
             else:
                 sp_times, sp_values = store.get(point["name"], quantity + "_setpoint", since)
-                tol = (point.get("tolerances") or {}).get(quantity)
                 if sp_times:
                     sp_x, sp_y = with_gaps(sp_times, sp_values, interval)
                     sp_x.append(datetime.fromtimestamp(now))
                     sp_y.append(sp_y[-1])
-                    if tol is not None:
-                        tol = float(tol)
-                        axis.fill_between(sp_x, [v - tol for v in sp_y], [v + tol for v in sp_y],
-                                          step="post", color=TEXT, alpha=0.06, lw=0)
-                        low_high += [min(sp_values) - tol, max(sp_values) + tol]
-                        note = f"   setpoint {sp_values[-1]:g} ± {tol:g} (shaded)"
-                    else:
-                        low_high += [min(sp_values), max(sp_values)]
-                        note = f"   setpoint {sp_values[-1]:g} (dashed)"
-                    axis.plot(sp_x, sp_y, color="#9a9a9a", lw=1, ls=(0, (4, 3)), drawstyle="steps-post")
+                    axis.plot(sp_x, sp_y, color="#8a8a8a", lw=1, ls=(0, (4, 3)),
+                              drawstyle="steps-post")
+                    low_high += [min(sp_values), max(sp_values)]
+                    tol = (point.get("tolerances") or {}).get(quantity)
+                    note = f"   setpoint {sp_values[-1]:g}" + (
+                        f" ± {float(tol):g} (shaded)" if tol is not None else " (dashed)")
+            dec = point_decimals(point) if quantity == "temperature" else 1
             if times:
                 xs, ys = with_gaps(times, values, interval)
-                axis.plot(xs, ys, color=color, lw=2, solid_capstyle="round", solid_joinstyle="round")
-                axis.plot([xs[-1]], [ys[-1]], marker="o", ms=6, color=color,
+                axis.plot(xs, ys, color=color, lw=2, solid_capstyle="round",
+                          solid_joinstyle="round")
+                axis.plot([xs[-1]], [ys[-1]], marker="o", ms=7, color=color,
                           markeredgecolor=SURFACE, markeredgewidth=1.5)
-                axis.annotate(f"{values[-1]:.{point_decimals(point)}f}", (xs[-1], ys[-1]), xytext=(8, 0),
-                              textcoords="offset points", va="center", fontsize=10,
+                axis.annotate(f"{values[-1]:.{dec}f}", (xs[-1], ys[-1]), xytext=(9, 0),
+                              textcoords="offset points", va="center", fontsize=12,
                               color=TEXT, annotation_clip=False)
                 low_high += [min(values), max(values)]
             else:
@@ -882,90 +1541,73 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
                 if quantity == "relative_humidity" and store.latest(point["name"], quantity) is None \
                         and store.latest(point["name"], "temperature") is not None:
                     empty = "This probe measures temperature only"
-                axis.text(0.5, 0.5, empty, transform=axis.transAxes,
-                          ha="center", va="center", color=TEXT_MUTED, fontsize=11)
+                axis.text(0.5, 0.5, empty, transform=axis.transAxes, ha="center", va="center",
+                          color=TEXT_MUTED, fontsize=13)
             if low_high:
                 low, high = min(low_high), max(low_high)
                 pad = max((MIN_SPAN[quantity] - (high - low)) / 2.0, (high - low) * 0.15, 0.2)
                 axis.set_ylim(low - pad, high + pad)
             axis.set_xlim(datetime.fromtimestamp(since), datetime.fromtimestamp(now))
-            title = CHART_TITLE[quantity] + note
-            axis.set_title(title, loc="left", fontsize=11, color=TEXT, fontweight="bold", pad=8)
+            axis.set_title(CHART_TITLE[quantity] + note, loc="left", fontsize=13, color=TEXT,
+                           fontweight="bold", pad=8)
             axis.grid(axis="y", color=HAIRLINE, lw=1)
             axis.set_axisbelow(True)
             for side in ("top", "right", "left"):
                 axis.spines[side].set_visible(False)
             axis.spines["bottom"].set_color(HAIRLINE)
-            axis.tick_params(colors=TEXT_MUTED, labelsize=9, length=0)
+            axis.tick_params(colors=TEXT_MUTED, labelsize=11, length=0)
             locator = mdates.AutoDateLocator(minticks=5, maxticks=9)
             axis.xaxis.set_major_locator(locator)
             axis.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator, show_offset=False))
-            line = axis.axvline(datetime.fromtimestamp(now), color="#9a9a9a", lw=1, visible=False)
+            line = axis.axvline(datetime.fromtimestamp(now), color="#8a8a8a", lw=1, visible=False)
             state["hover_lines"].append(line)
-        heading = f"{point['name']}: last {state['hours']} hour{'' if state['hours'] == 1 else 's'}"
-        if demo:
-            heading += "  (simulated data)"
-        figure.suptitle(heading, x=0.065, y=0.975, ha="left", fontsize=13, color=TEXT)
         canvas.draw_idle()
         state["dirty"] = False
         state["last_draw"] = now
 
-    def draw_icon(canvas_icon, kind: str) -> None:
-        """Status mark as a drawn shape: circle = fine, triangle = out of range,
-        crossed square = no data, hollow circle = optional probe not connected. Shape and colour both carry the meaning."""
-        canvas_icon.delete("all")
-        color = STATUS_COLOR[kind]
-        if kind == "good":
-            canvas_icon.create_oval(2, 2, 14, 14, fill=color, outline=color)
-        elif kind == "warning":
-            canvas_icon.create_polygon(8, 1, 15, 14, 1, 14, fill=color, outline=color)
-        elif kind == "idle":
-            canvas_icon.create_oval(3, 3, 13, 13, outline=color, width=2)
-        else:
-            canvas_icon.create_rectangle(2, 2, 14, 14, fill=color, outline=color)
-            canvas_icon.create_line(5, 5, 11, 11, fill=SURFACE, width=2)
-            canvas_icon.create_line(11, 5, 5, 11, fill=SURFACE, width=2)
-
-    def refresh_cards() -> None:
-        for index, (point, card) in enumerate(zip(points, cards)):
-            kind, icon, label = point_status(point, store, pollers[index].last_error)
-            temp = store.latest(point["name"], "temperature")
-            rh = store.latest(point["name"], "relative_humidity")
-            dew = store.latest(point["name"], "dew_point")
-            card["temp"].config(text=f"{temp[1]:.{point_decimals(point)}f} °C" if temp else "--")
-            card["rh"].config(text=f"{rh[1]:.1f} %" if rh else "")
-            draw_icon(card["icon"], kind)
-            card["status"].config(text=label)
-            bits = []
-            if temp:
-                bits.append(f"Updated {datetime.fromtimestamp(temp[0]):%H:%M:%S}")
-            if dew:
-                bits.append(f"dew point {dew[1]:.1f} °C")
-            bits.append(point.get("device", ""))
-            card["detail"].config(text="  ·  ".join(b for b in bits if b))
-            card["frame"].config(highlightbackground=TEXT if index == state["selected"] else HAIRLINE)
-
-    def refresh() -> None:
-        refresh_cards()
+    def refresh_detail_header() -> None:
+        index = state["selected"]
+        point = points[index]
+        kind, _icon, label = statuses[index]
+        detail_name.config(text=point["name"])
+        detail_status.delete("all")
+        head_font = font(18, True)
+        head = status_headline(kind, label)
+        detail_status.config(width=head_font.measure(head) + 44)
+        draw_icon(detail_status, 4, 10, 20, kind, STATUS_COLOR[kind], SURFACE)
+        detail_status.create_text(34, 20, text=head, font=head_font, fill=TEXT, anchor="w")
+        parts = []
+        for quantity in ("temperature", "relative_humidity"):
+            latest = store.latest(point["name"], quantity)
+            if latest:
+                dec = point_decimals(point) if quantity == "temperature" else 1
+                parts.append(f"{latest[1]:.{dec}f} {UNIT_SHORT[quantity]}")
+        detail_values.config(text="     ".join(parts), fg=TEXT_MUTED if kind in ("critical", "idle") else TEXT)
+        activity = describe_activity(point, pollers[index].info)
+        extra = [activity] if activity else []
+        if point.get("device"):
+            extra.append(point["device"])
+        latest = store.latest(point["name"], "temperature")
+        if latest:
+            extra.append(f"updated {ago(latest[0])}")
+        detail_activity.config(text="  ·  ".join(extra))
         for hours, button in buttons.items():
             active = hours == state["hours"]
-            button.config(bg=TEXT if active else SURFACE, fg=SURFACE if active else TEXT)
-        if state["dirty"] or time.time() - state["last_draw"] > 60:
-            draw_chart()
+            button.config(bg=TEXT if active else SURFACE_2, fg=APP_BG if active else TEXT)
 
     def on_move(event) -> None:
         lines = state.get("hover_lines", [])
         if event.inaxes is None or event.xdata is None:
             for line in lines:
                 line.set_visible(False)
-            readout.config(text="Move the pointer over the chart to read a value")
+            readout.config(text=readout_idle, fg=TEXT_MUTED)
             canvas.draw_idle()
             return
         point = points[state["selected"]]
         when = mdates.num2date(event.xdata).replace(tzinfo=None)
         epoch = when.timestamp()
         parts = [f"{when:%a %H:%M}"]
-        for quantity, unit in (("temperature", "°C"), ("relative_humidity", "%")):
+        for quantity in ("temperature", "relative_humidity"):
             times, values = store.get(point["name"], quantity, 0)
             if not times:
                 continue
@@ -973,34 +1615,117 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
             if i > 0 and abs(times[i - 1] - epoch) < abs(times[i] - epoch):
                 i -= 1
             if abs(times[i] - epoch) <= 600:
-                parts.append(f"{values[i]:.{point_decimals(point)}f} {unit}")
+                dec = point_decimals(point) if quantity == "temperature" else 1
+                parts.append(f"{values[i]:.{dec}f} {UNIT_SHORT[quantity]}")
         for line in lines:
             line.set_xdata([when, when])
             line.set_visible(True)
-        readout.config(text="    ".join(parts) if len(parts) > 1 else f"{parts[0]}    no reading")
+        readout.config(text="     ".join(parts) if len(parts) > 1 else f"{parts[0]}     no reading",
+                       fg=TEXT)
         canvas.draw_idle()
 
-    canvas.mpl_connect("motion_notify_event", on_move)
     class _Away:
         inaxes = None
         xdata = None
 
+    canvas.mpl_connect("motion_notify_event", on_move)
     canvas.mpl_connect("figure_leave_event", lambda _e: on_move(_Away()))
+
+    # ---- switching views ---------------------------------------------------
+    def show_overview() -> None:
+        state["view"] = "overview"
+        detail.pack_forget()
+        overview.pack(fill="both", expand=True)
+        hint_label.config(text=f"v{__version__}   ·   click a tile for its chart   ·   F11 full screen")
+        refresh()
+
+    def show_detail(index: int) -> None:
+        if not points:
+            return
+        state["view"] = "detail"
+        state["selected"] = index % len(points)
+        state["dirty"] = True
+        overview.pack_forget()
+        detail.pack(fill="both", expand=True)
+        detail_activity.pack(fill="x", padx=10, pady=(0, 8), before=chart_frame)
+        readout.config(text=readout_idle, fg=TEXT_MUTED)
+        hint_label.config(text=f"v{__version__}   ·   F11 full screen")
+        refresh()
+
+    def on_escape(_event=None) -> None:
+        if state["view"] == "detail":
+            show_overview()
+        else:
+            root.attributes("-fullscreen", False)
+
+    def step_point(delta: int) -> None:
+        if state["view"] == "detail":
+            show_detail(state["selected"] + delta)
+
+    root.bind("<Escape>", on_escape)
+    root.bind("<Left>", lambda _e: step_point(-1))
+    root.bind("<Right>", lambda _e: step_point(1))
+
+    def touched(_event=None) -> None:
+        state["last_input"] = time.time()
+
+    for sequence in ("<Motion>", "<Button>", "<Key>"):
+        root.bind_all(sequence, touched, add="+")
+
+    # ---- settings ----------------------------------------------------------
+    def close_window() -> None:
+        """Cancel pending timers first, so none fires after the window is gone."""
+        try:
+            for job in root.tk.splitlist(root.tk.call("after", "info")):
+                root.after_cancel(job)
+        except Exception:
+            pass
+        root.destroy()
+
+    def saved() -> None:
+        state["result"] = "restart"
+        close_window()
+
+    def open_settings(_event=None) -> None:
+        open_settings_window(root, config, config_path, demo, saved)
+
+    settings_button.bind("<Button-1>", open_settings)
+
+    # ---- updating ----------------------------------------------------------
+    def refresh() -> None:
+        statuses[:] = [point_status(p, store, pollers[i].last_error) for i, p in enumerate(points)]
+        if time.time() - state["shares_at"] > 30:
+            state["shares"] = {p["name"]: in_range_share(p, store, tile_hours) for p in points}
+            state["shares_at"] = time.time()
+        draw_pill()
+        if state["view"] == "overview":
+            for index in range(len(tiles)):
+                draw_tile(index)
+        else:
+            refresh_detail_header()
+            if state["dirty"] or time.time() - state["last_draw"] > 60:
+                draw_chart()
 
     def tick() -> None:
         try:
             while True:
                 _kind, name = events.get_nowait()
-                if name == points[state["selected"]]["name"]:
+                if points and name == points[state["selected"]]["name"]:
                     state["dirty"] = True
         except queue.Empty:
             pass
-        clock.config(text=datetime.now().strftime("%a %d %b %Y   %H:%M:%S"))
-        if syncer is not None:
-            sync_label.config(text=syncer.status)
+        clock.config(text=datetime.now().strftime("%a %d %b   %H:%M"))
+        if demo:
+            save_label.config(text="Demo: nothing is saved")
+        elif syncer is not None:
+            save_label.config(text=f"Saving on this PC  ·  {syncer.status}")
         else:
-            sync_label.config(text="" if demo else f"Saving to the \"{store.data_dir.name}\" folder")
-        refresh()
+            save_label.config(text=f'Saving on this PC, in the "{store.data_dir.name}" folder')
+        if state["view"] == "detail" and back_after > 0 \
+                and time.time() - state["last_input"] > back_after:
+            show_overview()
+        else:
+            refresh()
         root.after(2000, tick)
 
     failures: list = []
@@ -1009,12 +1734,395 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
             failures.append(exc_info)
             import traceback
             traceback.print_exception(*exc_info)
-            root.destroy()
+            close_window()
         root.report_callback_exception = on_error
-        root.after(int(exit_after * 1000), root.destroy)
+        root.after(int(exit_after * 1000), close_window)
+
+    show_overview()
+    if start_view == "detail" and points:
+        show_detail(0)
+    elif start_view == "settings":
+        root.after(400, open_settings)
     tick()
     root.mainloop()
-    return not failures
+    if failures:
+        return "failed"
+    return state["result"]
+
+
+def open_settings_window(root, config: dict, config_path: Optional[Path], demo: bool,
+                         on_saved) -> None:
+    """A form for the settings file. Saving rewrites the file (the previous
+    one is kept as .bak) and restarts the display with the new settings."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    win = tk.Toplevel(root)
+    win.title("Settings")
+    win.transient(root)
+    win.geometry("980x820")
+    win.minsize(860, 700)
+    style = ttk.Style(win)
+    if style.theme_use() == "default":
+        style.theme_use("clam")
+    from tkinter import font as tkfont
+    muted = "#6b6b6b"
+    base_font = tkfont.nametofont("TkDefaultFont")
+    small = base_font.copy()
+    small.configure(size=max(8, abs(int(base_font.cget("size"))) - 1))
+    bold = base_font.copy()
+    bold.configure(weight="bold")
+    win.update_idletasks()
+    x = root.winfo_rootx() + max(0, (root.winfo_width() - 980) // 2)
+    y = root.winfo_rooty() + max(0, (root.winfo_height() - 820) // 2)
+    win.geometry(f"980x820+{x}+{max(0, y)}")
+
+    outer = ttk.Frame(win, padding=16)
+    outer.pack(fill="both", expand=True)
+
+    # ---- the display as a whole -------------------------------------------
+    general = ttk.LabelFrame(outer, text="This display", padding=12)
+    general.pack(fill="x")
+    general.columnconfigure(1, weight=1)
+    title_var = tk.StringVar(value=config.get("title", "Lab Environment Monitor"))
+    notice_var = tk.StringVar(value=config.get("notice", ""))
+    sync_var = tk.StringVar(value=config.get("sync_dir", ""))
+    hours_choices = {"1 hour": 1, "24 hours": 24, "48 hours": 48}
+    hours_var = tk.StringVar(value=next((k for k, v in hours_choices.items()
+                                         if v == int(config.get("default_hours", 24))), "24 hours"))
+    back_var = tk.StringVar(value=f"{float(config.get('overview_after_min', 3)):g}")
+    full_var = tk.BooleanVar(value=bool(config.get("fullscreen", False)))
+
+    def row(parent, r, label, widget, hint=""):
+        ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=(0, 12), pady=3)
+        widget.grid(row=r, column=1, sticky="ew", pady=3)
+        if hint:
+            ttk.Label(parent, text=hint, foreground=muted, font=small).grid(
+                row=r, column=2, sticky="w", padx=(10, 0))
+
+    row(general, 0, "Title", ttk.Entry(general, textvariable=title_var))
+    row(general, 1, "Notice on screen", ttk.Entry(general, textvariable=notice_var),
+        "Empty for none")
+    sync_box = ttk.Frame(general)
+    ttk.Entry(sync_box, textvariable=sync_var).pack(side="left", fill="x", expand=True)
+
+    def browse() -> None:
+        chosen = filedialog.askdirectory(parent=win, title="Folder to copy the data files to")
+        if chosen:
+            sync_var.set(chosen)
+
+    ttk.Button(sync_box, text="Browse…", command=browse).pack(side="left", padx=(6, 0))
+    row(general, 2, "Copy data to folder", sync_box, "Empty: keep data on this PC only")
+    row(general, 3, "Chart opens at", ttk.Combobox(general, textvariable=hours_var, width=12,
+                                                   values=list(hours_choices), state="readonly"))
+    row(general, 4, "Back to overview after", ttk.Entry(general, textvariable=back_var, width=8),
+        "minutes without use (0 = never)")
+    ttk.Checkbutton(general, text="Start in full screen", variable=full_var).grid(
+        row=5, column=1, sticky="w", pady=(4, 0))
+
+    # ---- the measurement points -------------------------------------------
+    frame = ttk.LabelFrame(outer, text="Measurement points", padding=12)
+    frame.pack(fill="both", expand=True, pady=(12, 0))
+    frame.columnconfigure(1, weight=1)
+    frame.rowconfigure(0, weight=1)
+    left = ttk.Frame(frame)
+    left.grid(row=0, column=0, sticky="ns")
+    listbox = tk.Listbox(left, width=28, height=14, exportselection=False, activestyle="none",
+                         font=base_font)
+    listbox.pack(fill="y", expand=True)
+    list_buttons = ttk.Frame(left)
+    list_buttons.pack(fill="x", pady=(8, 0))
+
+    form_frame = ttk.Frame(frame)
+    form_frame.grid(row=0, column=1, sticky="nsew", padx=(18, 0))
+    form_frame.columnconfigure(1, weight=1)
+
+    items = [{"form": form_from_point(p), "original": p} for p in config.get("points", [])]
+    current = {"index": None}
+    label_to_driver = {v: k for k, v in DRIVER_LABELS.items()}
+    v = {key: tk.StringVar() for key in ("name", "activity", "device", "host", "port",
+                                         "serial_port", "interval_s", "decimals",
+                                         "target_temperature", "tol_temperature",
+                                         "target_relative_humidity", "tol_relative_humidity")}
+    driver_var = tk.StringVar()
+    optional_var = tk.BooleanVar()
+
+    rows_widgets: dict[str, list] = {}
+
+    def form_row(r, key, label, widget, hint=""):
+        lab = ttk.Label(form_frame, text=label)
+        lab.grid(row=r, column=0, sticky="w", padx=(0, 12), pady=3)
+        widget.grid(row=r, column=1, sticky="ew", pady=3)
+        parts = [lab, widget]
+        if hint:
+            h = ttk.Label(form_frame, text=hint, foreground=muted, font=small)
+            h.grid(row=r, column=2, sticky="w", padx=(10, 0))
+            parts.append(h)
+        rows_widgets[key] = parts
+
+    form_row(0, "name", "Name", ttk.Entry(form_frame, textvariable=v["name"]))
+    form_row(1, "activity", "What's happening", ttk.Entry(form_frame, textvariable=v["activity"]),
+             "Shown on the tile")
+    driver_box = ttk.Combobox(form_frame, textvariable=driver_var, state="readonly",
+                              values=list(DRIVER_LABELS.values()))
+    form_row(2, "driver", "Kind of device", driver_box)
+    form_row(3, "device", "Description", ttk.Entry(form_frame, textvariable=v["device"]),
+             "Model or serial number")
+    form_row(4, "host", "Address", ttk.Entry(form_frame, textvariable=v["host"]),
+             "The device's IP address")
+    form_row(5, "port", "Port", ttk.Entry(form_frame, textvariable=v["port"], width=8))
+    form_row(6, "serial_port", "Serial port", ttk.Entry(form_frame, textvariable=v["serial_port"]),
+             '"usb" on a Mac, or COM3 etc.')
+    form_row(7, "interval_s", "Read every", ttk.Entry(form_frame, textvariable=v["interval_s"],
+                                                      width=8), "seconds")
+
+    limits = ttk.Frame(form_frame)
+    limits.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(10, 4))
+    limits_title = ttk.Label(limits, text="", font=bold)
+    limits_title.grid(row=0, column=0, columnspan=6, sticky="w", pady=(0, 4))
+    target_widgets = []
+    for r, (quantity, word, unit) in enumerate((("temperature", "Temperature", "°C"),
+                                                ("relative_humidity", "Humidity", "%")), start=1):
+        ttk.Label(limits, text=word, width=13).grid(row=r, column=0, sticky="w", pady=2)
+        target_entry = ttk.Entry(limits, textvariable=v["target_" + quantity], width=8)
+        target_entry.grid(row=r, column=1, sticky="w")
+        plus = ttk.Label(limits, text="±")
+        plus.grid(row=r, column=2, padx=6)
+        target_widgets += [target_entry, plus]
+        ttk.Entry(limits, textvariable=v["tol_" + quantity], width=8).grid(row=r, column=3,
+                                                                          sticky="w")
+        ttk.Label(limits, text=unit).grid(row=r, column=4, sticky="w", padx=(6, 0))
+    limits_hint = ttk.Label(limits, text="", foreground=muted, font=small)
+    limits_hint.grid(row=3, column=0, columnspan=6, sticky="w", pady=(4, 0))
+
+    ttk.Checkbutton(form_frame, variable=optional_var,
+                    text='Only plugged in sometimes (shows "Not connected" instead of a fault)'
+                    ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(8, 2))
+    form_row(10, "decimals", "Decimals shown", ttk.Spinbox(form_frame, from_=0, to=3,
+                                                           textvariable=v["decimals"], width=6))
+    test_row = ttk.Frame(form_frame)
+    test_row.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+    test_button = ttk.Button(test_row, text="Test reading")
+    test_button.pack(side="left")
+    test_result = ttk.Label(test_row, text="Reads the device once with these settings. "
+                                           "It only asks for values.",
+                            foreground=muted, wraplength=520)
+    test_result.pack(side="left", padx=(12, 0))
+
+    def driver_key() -> str:
+        return label_to_driver.get(driver_var.get(), "quattro")
+
+    def update_fields(*_args) -> None:
+        driver = driver_key()
+        for key, needed in (("host", driver in NETWORK_DRIVERS),
+                            ("port", driver in NETWORK_DRIVERS),
+                            ("serial_port", driver == "vaisala")):
+            for widget in rows_widgets[key]:
+                if needed:
+                    widget.grid()
+                else:
+                    widget.grid_remove()
+        if driver in SETPOINT_DRIVERS:
+            limits_title.config(text="Allowed difference from the chamber's own setpoint")
+            limits_hint.config(text="Leave empty for no in-range check.")
+            for widget in target_widgets:
+                widget.grid_remove()
+        else:
+            limits_title.config(text="Target and allowed difference")
+            limits_hint.config(text="Leave both empty for no in-range check.")
+            for widget in target_widgets:
+                widget.grid()
+
+    def on_driver_change(*_args) -> None:
+        driver = driver_key()
+        if driver in DEFAULT_PORTS and v["port"].get().strip() in ("", *map(str, DEFAULT_PORTS.values())):
+            v["port"].set(str(DEFAULT_PORTS[driver]))
+        update_fields()
+
+    driver_box.bind("<<ComboboxSelected>>", on_driver_change)
+
+    def read_form() -> dict:
+        form = {key: var.get() for key, var in v.items()}
+        form["driver"] = driver_key()
+        form["optional"] = bool(optional_var.get())
+        return form
+
+    def write_form(form: dict) -> None:
+        for key, var in v.items():
+            value = form.get(key, "")
+            var.set("" if value is None else str(value))
+        driver_var.set(DRIVER_LABELS.get(form.get("driver", "quattro"), DRIVER_LABELS["quattro"]))
+        optional_var.set(bool(form.get("optional")))
+        update_fields()
+
+    def commit() -> None:
+        if current["index"] is not None and current["index"] < len(items):
+            items[current["index"]]["form"] = read_form()
+
+    def fill_list(select: Optional[int] = None) -> None:
+        listbox.delete(0, "end")
+        for item in items:
+            listbox.insert("end", item["form"].get("name") or "(no name)")
+        if select is not None and items:
+            select = max(0, min(select, len(items) - 1))
+            listbox.selection_clear(0, "end")
+            listbox.selection_set(select)
+            listbox.see(select)
+            current["index"] = select
+            write_form(items[select]["form"])
+        set_form_state("normal" if items else "disabled")
+
+    def set_form_state(mode: str) -> None:
+        for child in form_frame.winfo_children():
+            try:
+                child.state(["!disabled"] if mode == "normal" else ["disabled"])
+            except (AttributeError, tk.TclError):
+                pass
+
+    def on_select(_event=None) -> None:
+        chosen = listbox.curselection()
+        if not chosen or chosen[0] == current["index"]:
+            return
+        commit()
+        current["index"] = chosen[0]
+        write_form(items[chosen[0]]["form"])
+        test_result.config(text="", foreground=muted)
+
+    listbox.bind("<<ListboxSelect>>", on_select)
+
+    def on_name(*_args) -> None:
+        index = current["index"]
+        if index is not None and index < listbox.size():
+            listbox.delete(index)
+            listbox.insert(index, v["name"].get() or "(no name)")
+            listbox.selection_set(index)
+
+    v["name"].trace_add("write", on_name)
+
+    def add_point() -> None:
+        commit()
+        items.append({"form": form_from_point({
+            "name": f"New point {len(items) + 1}", "driver": "quattro", "interval_s": 30,
+            "tolerances": {"temperature": 1.0, "relative_humidity": 2.0}}), "original": {}})
+        current["index"] = None
+        fill_list(len(items) - 1)
+
+    def remove_point() -> None:
+        index = current["index"]
+        if index is None or not items:
+            return
+        name = items[index]["form"].get("name", "")
+        if not messagebox.askyesno("Remove point", f'Remove "{name}" from this display?\n\n'
+                                   "Its data files stay on the PC.", parent=win):
+            return
+        del items[index]
+        current["index"] = None
+        fill_list(index)
+
+    def move(delta: int) -> None:
+        index = current["index"]
+        if index is None or not 0 <= index + delta < len(items):
+            return
+        commit()
+        items[index], items[index + delta] = items[index + delta], items[index]
+        current["index"] = None
+        fill_list(index + delta)
+
+    for text, command in (("Add", add_point), ("Remove", remove_point),
+                          ("Up", lambda: move(-1)), ("Down", lambda: move(1))):
+        ttk.Button(list_buttons, text=text, command=command, width=7).pack(side="left", padx=(0, 4))
+
+    # ---- test reading ------------------------------------------------------
+    def test_reading() -> None:
+        index = current["index"]
+        if index is None:
+            return
+        try:
+            point = point_from_form(read_form(), items[index]["original"])
+        except ValueError as exc:
+            test_result.config(text=str(exc), foreground=STATUS_COLOR["critical"])
+            return
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["ok"] = describe_readings(DRIVERS[point["driver"]](point))
+            except Exception as exc:                      # shown to the person, never raised
+                result["error"] = str(exc) or type(exc).__name__
+
+        test_button.state(["disabled"])
+        test_result.config(text="Reading…", foreground=muted)
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll() -> None:
+            if not win.winfo_exists():
+                return
+            if not result:
+                win.after(200, poll)
+                return
+            test_button.state(["!disabled"])
+            if "ok" in result:
+                test_result.config(text="OK:  " + result["ok"], foreground="#0b7a1c")
+            else:
+                test_result.config(text="Could not read:  " + result["error"],
+                                   foreground=STATUS_COLOR["critical"])
+
+        poll()
+
+    test_button.config(command=test_reading)
+
+    # ---- save / cancel -----------------------------------------------------
+    bottom = ttk.Frame(outer)
+    bottom.pack(fill="x", pady=(14, 0))
+    error_label = ttk.Label(bottom, text="", foreground=STATUS_COLOR["critical"], wraplength=560)
+    error_label.pack(side="left", fill="x", expand=True)
+    save_button = ttk.Button(bottom, text="Save and apply")
+    save_button.pack(side="right")
+    ttk.Button(bottom, text="Cancel", command=win.destroy).pack(side="right", padx=(0, 8))
+    if demo or config_path is None:
+        error_label.config(text="Demo: changes here are not saved.", foreground=muted)
+
+    def save() -> None:
+        commit()
+        if demo or config_path is None:
+            error_label.config(text="Demo: changes here are not saved.", foreground=muted)
+            return
+        try:
+            title = title_var.get().strip()
+            if not title:
+                raise ValueError("The title is empty")
+            back = _number(back_var.get(), "Back to overview after", 0, 240)
+            new_points = []
+            for index, item in enumerate(items):
+                try:
+                    new_points.append(point_from_form(item["form"], item["original"]))
+                except ValueError:
+                    current["index"] = None
+                    fill_list(index)
+                    raise
+            check_points(new_points)
+        except ValueError as exc:
+            error_label.config(text=str(exc), foreground=STATUS_COLOR["critical"])
+            return
+        new_config = json.loads(json.dumps(config))
+        new_config.update({"title": title, "notice": notice_var.get().strip(),
+                           "sync_dir": sync_var.get().strip(),
+                           "default_hours": hours_choices.get(hours_var.get(), 24),
+                           "overview_after_min": back, "fullscreen": bool(full_var.get()),
+                           "points": new_points})
+        try:
+            save_config(config_path, new_config)
+        except OSError as exc:
+            error_label.config(text=f"Could not save the settings file: {exc}",
+                               foreground=STATUS_COLOR["critical"])
+            return
+        win.destroy()
+        on_saved()
+
+    save_button.config(command=save)
+    win.bind("<Escape>", lambda _e: win.destroy())
+    fill_list(0)
+    win.focus_set()
 
 
 # ---------------------------------------------------------------------------
@@ -1028,6 +2136,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--headless", action="store_true", help="log without a window")
     parser.add_argument("--exit-after", type=float, default=0.0, metavar="SECONDS",
                         help="close by itself after this long (used by the build's self-test)")
+    parser.add_argument("--start-view", default="overview",
+                        choices=("overview", "detail", "settings"), help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
@@ -1038,57 +2148,63 @@ def main(argv: Optional[list[str]] = None) -> int:
                               encoding="utf-8")
         except OSError:
             pass
-    if args.demo:
-        config = json.loads(json.dumps(DEMO_CONFIG))
-        data_dir = Path(tempfile.mkdtemp(prefix="lab_monitor_demo_"))
-    else:
-        config = load_config(Path(args.config) if args.config else base / CONFIG_NAME)
-        data_dir = Path(config.get("data_dir") or "data").expanduser()
-        if not data_dir.is_absolute():
-            data_dir = base / data_dir
+    config_path = None if args.demo else (Path(args.config) if args.config else base / CONFIG_NAME)
+    start_view = args.start_view
 
-    store = Store(data_dir)
-    if args.demo:
-        store.preload_demo(config["points"])
-    else:
-        store.load_history(config["points"])
-
-    stop = threading.Event()
-    events: "queue.Queue" = queue.Queue()
-    pollers = [Poller(point, store, events, stop) for point in config["points"]]
-    for poller in pollers:
-        poller.start()
-
-    syncer = None
-    if config.get("sync_dir") and not args.demo:
-        syncer = Syncer(store, Path(config["sync_dir"]).expanduser(),
-                        float(config.get("sync_minutes", 5)), stop)
-        syncer.start()
-
-    try:
-        if args.headless:
-            print(f"Logging {len(pollers)} point(s) into {data_dir}. Press Ctrl+C to stop.")
-            deadline = time.monotonic() + args.exit_after if args.exit_after else None
-            while deadline is None or time.monotonic() < deadline:
-                try:
-                    kind, name = events.get(timeout=1.0)
-                except queue.Empty:
-                    continue
-                index = [p["name"] for p in config["points"]].index(name)
-                if kind == "reading":
-                    latest = store.latest(name, "temperature")
-                    print(f"{datetime.now():%H:%M:%S}  {name}: {latest[1]:.1f} degC")
-                else:
-                    print(f"{datetime.now():%H:%M:%S}  {name}: {pollers[index].last_error}")
+    while True:                       # runs again after the settings are saved
+        if args.demo:
+            config = json.loads(json.dumps(DEMO_CONFIG))
+            data_dir = Path(tempfile.mkdtemp(prefix="lab_monitor_demo_"))
         else:
-            if not run_window(config, store, pollers, syncer, events, args.demo,
-                              args.exit_after):
-                return 1
-    except KeyboardInterrupt:
-        print("\nStopped.")
-    finally:
-        stop.set()
-    return 0
+            config = load_config(config_path)
+            data_dir = Path(config.get("data_dir") or "data").expanduser()
+            if not data_dir.is_absolute():
+                data_dir = base / data_dir
+
+        store = Store(data_dir)
+        if args.demo:
+            store.preload_demo(config["points"])
+        else:
+            store.load_history(config["points"])
+
+        stop = threading.Event()
+        events: "queue.Queue" = queue.Queue()
+        pollers = [Poller(point, store, events, stop) for point in config["points"]]
+        for poller in pollers:
+            poller.start()
+
+        syncer = None
+        if config.get("sync_dir") and not args.demo:
+            syncer = Syncer(store, Path(config["sync_dir"]).expanduser(),
+                            float(config.get("sync_minutes", 5)), stop)
+            syncer.start()
+
+        result = "closed"
+        try:
+            if args.headless:
+                print(f"Logging {len(pollers)} point(s) into {data_dir}. Press Ctrl+C to stop.")
+                deadline = time.monotonic() + args.exit_after if args.exit_after else None
+                while deadline is None or time.monotonic() < deadline:
+                    try:
+                        kind, name = events.get(timeout=1.0)
+                    except queue.Empty:
+                        continue
+                    index = [p["name"] for p in config["points"]].index(name)
+                    if kind == "reading":
+                        latest = store.latest(name, "temperature")
+                        print(f"{datetime.now():%H:%M:%S}  {name}: {latest[1]:.1f} degC")
+                    else:
+                        print(f"{datetime.now():%H:%M:%S}  {name}: {pollers[index].last_error}")
+            else:
+                result = run_window(config, store, pollers, syncer, events, args.demo,
+                                    args.exit_after, config_path, start_view)
+        except KeyboardInterrupt:
+            print("\nStopped.")
+        finally:
+            stop.set()
+        if result != "restart":
+            return 1 if result == "failed" else 0
+        start_view = "overview"
 
 
 if __name__ == "__main__":

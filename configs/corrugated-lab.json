@@ -13,8 +13,7 @@
       "host": "192.168.1.200",
       "port": 2000,
       "sensor": "probe1",
-      "interval_s": 30,
-      "targets": {}
+      "interval_s": 30
     }
   ]
 }

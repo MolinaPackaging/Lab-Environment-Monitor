@@ -1,7 +1,7 @@
 """Simulated Watlow F4T chamber controller for the tests (answers on 127.0.0.1 only)."""
 import socket, sys, threading
 port = int(sys.argv[1])
-REPLY = {"*IDN?": "Watlow,F4T,0039928,04:07:0012", ":UNIT:TEMPERATURE?": "C", ":SOURCE:CLOOP1:PVALUE?": "23.001848", ":SOURCE:CLOOP1:SPOINT?": "23.0", ":SOURCE:CLOOP2:PVALUE?": "52.841930", ":SOURCE:CLOOP2:SPOINT?": "50.0", ":PROGRAM:SELECTED:STATE?": "STOP"}
+REPLY = {"*IDN?": "Watlow,F4T,0039928,04:07:0012", ":UNIT:TEMPERATURE?": "C", ":SOURCE:CLOOP1:PVALUE?": "23.001848", ":SOURCE:CLOOP1:SPOINT?": "23.0", ":SOURCE:CLOOP2:PVALUE?": "52.841930", ":SOURCE:CLOOP2:SPOINT?": "50.0", ":PROGRAM:SELECTED:STATE?": "RUNNING"}
 def handle(c):
     buf = b""
     try:

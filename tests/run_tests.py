@@ -8,6 +8,8 @@
    Synergy Quattro and Watlow F4T, and check the CSV it writes.
 2. Window: open the live display with simulated data and let it close itself.
 3. Vaisala probe (source only): read through a pretend USB adapter.
+4. Settings (source only): the settings form's conversions, and the real
+   settings window saving a file without losing anything in it.
 """
 from __future__ import annotations
 
@@ -90,10 +92,12 @@ def test_logging(program: list[str]) -> None:
 
 
 def test_window(program: list[str]) -> None:
-    done = subprocess.run(program + ["--demo", "--exit-after", "8"], timeout=180)
-    if done.returncode != 0:
-        raise SystemExit(f"FAIL: window run exited with code {done.returncode}")
-    print("PASS  window: live display opened, drew and closed without errors")
+    for view in ("overview", "detail", "settings"):
+        done = subprocess.run(program + ["--demo", "--exit-after", "8", "--start-view", view],
+                              timeout=180)
+        if done.returncode != 0:
+            raise SystemExit(f"FAIL: {view} view exited with code {done.returncode}")
+    print("PASS  window: overview, chart and settings opened, drew and closed without errors")
 
 
 def test_vaisala() -> None:
@@ -152,6 +156,92 @@ def test_vaisala() -> None:
     print("PASS  Vaisala probe: read through a pretend USB adapter, read requests only")
 
 
+def test_settings_conversions() -> None:
+    sys.path.insert(0, str(ROOT))
+    import lab_monitor as m
+
+    for path in sorted((ROOT / "configs").glob("*.json")):
+        config = json.loads(path.read_text(encoding="utf-8"))
+        for point in config["points"]:
+            again = m.point_from_form(m.form_from_point(point), point)
+            if again != point:
+                raise SystemExit(f"FAIL: settings form changes {path.name} / {point['name']}:"
+                                 f"\n  {point}\n  {again}")
+    form = m.form_from_point({"name": "Room", "driver": "ithx", "host": "192.168.1.200"})
+    form.update(target_temperature="23", tol_temperature="")
+    try:
+        m.point_from_form(form)
+    except ValueError as exc:
+        if "target" not in str(exc):
+            raise SystemExit(f"FAIL: unexpected message: {exc}")
+    else:
+        raise SystemExit("FAIL: a target without a tolerance was accepted")
+    for bad in ({"host": "10.10.1.3 x"}, {"interval_s": "1"}, {"port": "70000"}, {"name": " "}):
+        form = m.form_from_point({"name": "Chamber", "driver": "quattro", "host": "10.10.1.3"})
+        form.update(bad)
+        try:
+            m.point_from_form(form)
+        except ValueError:
+            continue
+        raise SystemExit(f"FAIL: settings accepted {bad}")
+    try:
+        m.check_points([{"name": "A"}, {"name": "a"}])
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("FAIL: two points with the same name were accepted")
+    print("PASS  settings: lab files survive the form unchanged, bad entries are refused")
+
+
+def test_settings_window() -> None:
+    sys.path.insert(0, str(ROOT))
+    import queue
+    from tkinter import ttk
+    import lab_monitor as m
+
+    original = json.loads((ROOT / "configs" / "lab1.json").read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "lab_monitor_config.json"
+        path.write_text(json.dumps(original), encoding="utf-8")
+        config = m.load_config(path)
+        store = m.Store(Path(tmp) / "data")
+        pollers = [m.Poller(p, store, queue.Queue(), None) for p in config["points"]]
+        real_open = m.open_settings_window
+
+        def open_and_save(root, *args):
+            real_open(root, *args)
+
+            def press() -> None:
+                stack = list(root.winfo_children())
+                while stack:
+                    widget = stack.pop()
+                    stack.extend(widget.winfo_children())
+                    if isinstance(widget, ttk.Button) and widget.cget("text") == "Save and apply":
+                        widget.invoke()
+                        return
+                raise RuntimeError("no Save button found")
+
+            root.after(1500, press)
+
+        m.open_settings_window = open_and_save
+        try:
+            result = m.run_window(config, store, pollers, None, queue.Queue(), False,
+                                  exit_after=20, config_path=path, start_view="settings")
+        finally:
+            m.open_settings_window = real_open
+        if result != "restart":
+            raise SystemExit(f"FAIL: saving the settings returned {result!r}, not a restart")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["points"] != original["points"]:
+            raise SystemExit("FAIL: saving unchanged settings changed the points")
+        for key, value in original.items():
+            if key != "points" and saved.get(key) != value:
+                raise SystemExit(f"FAIL: saving unchanged settings changed {key}")
+        if not path.with_name(path.name + ".bak").exists():
+            raise SystemExit("FAIL: no backup of the previous settings file")
+    print("PASS  settings window: Save writes the file unchanged, keeps a backup, restarts")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", help="test this packaged program instead of the source")
@@ -162,12 +252,15 @@ def main() -> int:
     test_logging(program)
     if not args.exe:
         test_vaisala()
+        test_settings_conversions()
     if args.no_window:
         print("SKIP  window test")
     elif os.name != "nt" and sys.platform != "darwin" and not os.environ.get("DISPLAY"):
         print("SKIP  window test (no display)")
     else:
         test_window(program)
+        if not args.exe:
+            test_settings_window()
     print("ALL PASSED")
     return 0
 

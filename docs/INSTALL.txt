@@ -23,9 +23,19 @@ TO START IT AUTOMATICALLY when someone signs in to the PC:
    press Windows+R, type  shell:startup  and press Enter, then put a shortcut
    to LabMonitor.exe in the folder that opens.
 
-TO UPDATE: download the newer zip for this lab and replace both files.
-   The "data" folder is not touched.
+TO CHANGE WHAT IT SHOWS: click Settings in the top right corner. You can
+   rename points, write what is happening in each chamber, put a notice on
+   the screen, add or remove devices, and press "Test reading" to check a
+   device before saving. Saving restarts the display with the new settings.
+   The previous settings file is kept as lab_monitor_config.json.bak.
 
-Keys in the window:  F11 full screen,  Esc leave full screen.
+TO UPDATE: download the newer zip and replace ONLY LabMonitor.exe.
+   Keep lab_monitor_config.json: it holds this PC's settings, including
+   anything changed in Settings. The "data" folder is not touched.
+
+Click a tile to see its full chart (last 1, 24 or 48 hours). The display
+goes back to the overview by itself after a few minutes without use.
+Keys:  F11 full screen,  Esc back to the overview or leave full screen,
+       left/right arrows: the next point's chart.
 If something goes wrong, error messages are in lab_monitor_errors.log
 next to the program.

@@ -73,10 +73,19 @@ device and the PC.
 | Chamber 1 (reach-in) | 10.10.1.8 | 255.0.0.0 |
 | Omega iTHX-SD | 192.168.1.200 | not recorded |
 
-On the Lab 1 PC, with both chambers on one small switch, the PC's port on that
-switch should be `10.10.1.100` with mask `255.255.255.0` and no gateway. This
-arrangement has not been tried yet; so far both chambers were read from one
-computer using two separate USB Ethernet adapters.
+The Lab 1 PC reaches each chamber through its own USB Ethernet adapter. Both
+chambers sit in the same 10.10.1.x range, so the two adapters get different
+masks to tell the PC which cable leads to which chamber:
+
+| Adapter cabled to | PC address | Mask | Gateway / DNS |
+|---|---|---|---|
+| Chamber 2 (walk-in) | 10.10.1.6 | 255.255.255.248 | leave empty |
+| Chamber 1 (reach-in) | 10.10.1.100 | 255.255.255.0 | leave empty |
+
+The narrow mask covers only 10.10.1.0 to 10.10.1.7, which includes the walk-in
+(.3) and not the reach-in (.8). These are the settings both chambers were read
+with from one computer. If the two adapters are swapped, neither chamber
+answers.
 
 ## Settings file
 

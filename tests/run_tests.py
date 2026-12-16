@@ -92,12 +92,15 @@ def test_logging(program: list[str]) -> None:
 
 
 def test_window(program: list[str]) -> None:
-    for view in ("overview", "detail", "settings"):
-        done = subprocess.run(program + ["--demo", "--exit-after", "8", "--start-view", view],
-                              timeout=180)
+    runs = [(view, "light") for view in ("overview", "detail", "settings")]
+    runs += [("overview", "dark"), ("detail", "dark")]
+    for view, theme in runs:
+        done = subprocess.run(program + ["--demo", "--exit-after", "8", "--start-view", view,
+                                         "--theme", theme], timeout=180)
         if done.returncode != 0:
-            raise SystemExit(f"FAIL: {view} view exited with code {done.returncode}")
-    print("PASS  window: overview, chart and settings opened, drew and closed without errors")
+            raise SystemExit(f"FAIL: {view} view ({theme}) exited with code {done.returncode}")
+    print("PASS  window: overview, chart and settings, light and dark, drew and closed "
+          "without errors")
 
 
 def test_vaisala() -> None:

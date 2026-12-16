@@ -48,7 +48,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 CONFIG_NAME = "lab_monitor_config.json"
 CSV_HEADER = ["timestamp_utc", "timestamp_local", "location", "device",
@@ -1002,68 +1002,170 @@ def ago(epoch: float) -> str:
 
 # ---------------------------------------------------------------------------
 #  Window
+#  Colours follow the CPULD design system (Virginia Tech brand values):
+#  a maroon band on top, burnt orange only for small marks, Hokie Stone text,
+#  square corners, no shadows. Colour on a tile means a problem; a point that
+#  is fine stays plain.
 # ---------------------------------------------------------------------------
 
-APP_BG = "#121212"
-SURFACE = "#1c1c1c"
-SURFACE_2 = "#272727"
-HAIRLINE = "#333333"
-BAND = "#2b2b2b"
-TEXT = "#efefef"
-TEXT_MUTED = "#9c9c9c"
-STATUS_COLOR = {"good": "#0aac23", "warning": "#fbb315", "critical": "#dc3c3d",
-                "idle": "#6f6f6f"}
-ON_STATUS = {"good": "#0f0f0f", "warning": "#0f0f0f", "critical": "#ffffff",
-             "idle": "#ffffff"}
-SERIES = {"temperature": "#e76624", "relative_humidity": "#338ced"}
-CHART_TITLE = {"temperature": "Temperature (°C)",
-               "relative_humidity": "Relative humidity (%)"}
+MAROON = "#861f41"
+MAROON_DARK = "#6b1934"
+BURNT_ORANGE = "#e5751f"
+INK = "#3b3c3e"
+WHITE = "#ffffff"
+ON_MAROON_MUTED = "#ecd3db"
+STATUS_FILL = {"warning": "#f7ea48", "critical": "#ce0058"}     # triumphant yellow, boundless pink
+ON_STATUS = {"warning": INK, "critical": WHITE}
+STATUS_COLOR = {"good": "#3b3c3e", "warning": "#f7ea48", "critical": "#ce0058",
+                "idle": "#75787b"}
+SERIES = {"temperature": BURNT_ORANGE, "relative_humidity": "#508590"}   # sustainable teal
+THEMES = {
+    "light": {"bg": "#ffffff", "tile": "#f3f1ef", "line": "#d7d2cb", "grid": "#e5e1e6",
+              "band": "#e2dfda", "ink": INK, "muted": "#5e6062", "faded": "#9a9b9c",
+              "heading": MAROON, "setpoint": "#75787b", "hover": MAROON,
+              "warn_mark": INK, "press": "#e5e1e6"},
+    "dark": {"bg": "#1e1b1c", "tile": "#2a2627", "line": "#4a4446", "grid": "#3a3436",
+             "band": "#3d3739", "ink": "#f3f1ee", "muted": "#b5b2ae", "faded": "#77716f",
+             "heading": "#f3f1ee", "setpoint": "#8f8b88", "hover": BURNT_ORANGE,
+             "warn_mark": "#f7ea48", "press": "#3a3436"},
+}
+CHART_TITLE = {"temperature": "Temperature", "relative_humidity": "Relative humidity"}
 QUANTITY_NAME = {"temperature": "Temperature", "relative_humidity": "Humidity"}
 UNIT_SHORT = {"temperature": "°C", "relative_humidity": "%"}
 MIN_SPAN = {"temperature": 2.0, "relative_humidity": 6.0}
+SEP = "  |  "                         # CPULD joins facts with a spaced pipe
+
+
+def theme_name(config: dict) -> str:
+    name = str(config.get("theme", "light")).strip().lower()
+    return name if name in THEMES else "light"
+
+
+def resource_dir() -> Path:
+    """Where files packed with the program are: beside the script, or inside the .exe."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+
+def load_brand_fonts() -> list[Path]:
+    """Make the bundled Rubik font (the web stand-in for VT's Acherus Grotesque)
+    available to this program only. Nothing is installed on the PC. Returns the
+    files that were loaded; without them the window uses the system font."""
+    files = sorted((resource_dir() / "fonts").glob("*.ttf"))
+    loaded = []
+    for path in files:
+        try:
+            if sys.platform == "win32":
+                import ctypes
+                if ctypes.windll.gdi32.AddFontResourceExW(str(path), 0x10, 0):   # FR_PRIVATE
+                    loaded.append(path)
+            elif sys.platform == "darwin":
+                import ctypes
+                cf = ctypes.cdll.LoadLibrary(
+                    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+                ct = ctypes.cdll.LoadLibrary(
+                    "/System/Library/Frameworks/CoreText.framework/CoreText")
+                cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+                cf.CFURLCreateFromFileSystemRepresentation.argtypes = [
+                    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
+                ct.CTFontManagerRegisterFontsForURL.argtypes = [
+                    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+                raw = str(path).encode()
+                url = cf.CFURLCreateFromFileSystemRepresentation(None, raw, len(raw), False)
+                if url and ct.CTFontManagerRegisterFontsForURL(url, 1, None):   # this process
+                    loaded.append(path)
+            else:
+                import ctypes
+                import ctypes.util
+                fc = ctypes.CDLL(ctypes.util.find_library("fontconfig") or "libfontconfig.so.1")
+                fc.FcConfigAppFontAddFile.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                if fc.FcConfigAppFontAddFile(None, str(path).encode()):
+                    loaded.append(path)
+        except Exception:
+            pass
+    return loaded
+
+
+def sharp_on_windows() -> None:
+    """Tell Windows the program draws at the screen's real resolution, so text
+    is not stretched and blurred on scaled (125 %, 150 %) displays."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 
 def run_window(config: dict, store: Store, pollers: list[Poller],
                syncer: Optional[Syncer], events: "queue.Queue", demo: bool,
                exit_after: float = 0.0, config_path: Optional[Path] = None,
                start_view: str = "overview") -> str:
-    """Show the display. Returns "closed", "restart" (settings were saved) or
-    "failed" (an error during a self-test)."""
+    """Show the display. Returns "closed", "restart" (settings were saved),
+    "retheme" (switch between light and dark) or "failed" (an error during a
+    self-test)."""
     import tkinter as tk
     from tkinter import font as tkfont
 
     import matplotlib
     matplotlib.use("TkAgg")
     import matplotlib.dates as mdates
+    from matplotlib import font_manager
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
     from matplotlib.figure import Figure
 
+    C = THEMES[theme_name(config)]
     points = config["points"]
     state = {"view": "overview", "selected": 0, "hours": int(config.get("default_hours", 24)),
              "dirty": True, "last_draw": 0.0, "last_input": time.time(),
-             "result": "closed", "shares": {}, "shares_at": 0.0}
+             "result": "closed", "shares": {}, "shares_at": 0.0, "hover_tile": None}
     tile_hours = float(config.get("tile_hours", 24))
     back_after = float(config.get("overview_after_min", 3)) * 60
     statuses: list[tuple[str, str, str]] = [("idle", "", "") for _ in points]
 
+    sharp_on_windows()
+    brand_fonts = load_brand_fonts()
     root = tk.Tk()
     root.title(config.get("title", "Lab Environment Monitor"))
-    root.configure(bg=APP_BG)
+    root.configure(bg=C["bg"])
+    ui = max(1.0, root.winfo_fpixels("1i") / 96.0)     # screen scaling, 1.0 = 100 %
+
+    def S(value: float) -> int:
+        return int(round(value * ui))
+
     screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{max(900, min(1440, screen_w - 60))}x{max(600, min(900, screen_h - 90))}")
-    root.minsize(860, 560)
+    root.geometry(f"{max(S(900), min(S(1440), screen_w - S(60)))}"
+                  f"x{max(S(600), min(S(900), screen_h - S(90)))}")
+    root.minsize(S(860), S(560))
     if config.get("fullscreen"):
         root.attributes("-fullscreen", True)
     root.bind("<F11>", lambda _e: root.attributes(
         "-fullscreen", not root.attributes("-fullscreen")))
 
     available = set(tkfont.families(root))
-    family = next((f for f in ("Segoe UI", "Helvetica Neue", "SF Pro Text", "Inter",
-                               "Roboto", "DejaVu Sans", "Liberation Sans") if f in available),
+    family = next((f for f in ("Rubik", "Segoe UI", "Helvetica Neue", "SF Pro Text", "Inter",
+                               "Roboto", "Arial", "DejaVu Sans", "Liberation Sans")
+                   if f in available),
                   tkfont.nametofont("TkDefaultFont").actual("family"))
+    chart_family = ["DejaVu Sans"]
+    for path in brand_fonts:
+        try:
+            font_manager.fontManager.addfont(str(path))
+        except Exception:
+            pass
+    try:
+        font_manager.findfont(font_manager.FontProperties(family=family), fallback_to_default=False)
+        chart_family = [family, "DejaVu Sans"]
+    except Exception:
+        pass
     fonts: dict = {}
 
     def font(px: float, bold: bool = False):
+        """A font sized in screen pixels (callers scale fixed sizes with S)."""
         key = (max(7, int(px)), bold)
         if key not in fonts:
             fonts[key] = tkfont.Font(root, family=family, size=-key[0],
@@ -1082,85 +1184,130 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
             text = text.rstrip() + "…"
         return chosen, text
 
-    def round_rect(canvas, x0, y0, x1, y1, r, **kw):
-        r = max(0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
-        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
-               x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
-        return canvas.create_polygon(pts, smooth=True, **kw)
-
-    def top_rect(canvas, x0, y0, x1, y1, r, **kw):
-        """Rounded at the top only, for a tile's status band."""
-        r = max(0, min(r, (x1 - x0) / 2, (y1 - y0)))
-        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1, x1, y1, x0, y1, x0, y1,
-               x0, y0 + r, x0, y0]
-        return canvas.create_polygon(pts, smooth=True, **kw)
-
     def draw_icon(canvas, x, y, size, kind, color, hole):
-        """Shape carries the meaning as well as colour: circle = fine,
-        triangle = out of range, crossed square = no data, ring = not connected."""
+        """Square marks, as in the CPULD style; the shape carries the meaning as
+        well as the colour: filled square = fine, triangle = out of range,
+        crossed square = no data, hollow square = not connected."""
         s = size
         if kind == "good":
-            canvas.create_oval(x, y, x + s, y + s, fill=color, outline=color)
+            canvas.create_rectangle(x, y, x + s, y + s, fill=color, outline=color)
         elif kind == "warning":
             canvas.create_polygon(x + s / 2, y, x + s, y + s, x, y + s, fill=color, outline=color)
         elif kind == "idle":
-            w = max(2, s / 7)
-            canvas.create_oval(x + w / 2, y + w / 2, x + s - w / 2, y + s - w / 2,
-                               outline=color, width=w)
+            w = max(2, s / 6)
+            canvas.create_rectangle(x + w / 2, y + w / 2, x + s - w / 2, y + s - w / 2,
+                                    outline=color, width=w)
         else:
             canvas.create_rectangle(x, y, x + s, y + s, fill=color, outline=color)
             m, w = s * 0.27, max(2, s / 7)
             canvas.create_line(x + m, y + m, x + s - m, y + s - m, fill=hole, width=w)
             canvas.create_line(x + s - m, y + m, x + m, y + s - m, fill=hole, width=w)
 
-    # ---- header ------------------------------------------------------------
-    header = tk.Frame(root, bg=APP_BG)
-    header.pack(fill="x", padx=24, pady=(16, 10))
-    title_label = tk.Label(header, text=config.get("title", "Lab Environment Monitor"),
-                           bg=APP_BG, fg=TEXT, font=font(30, True))
-    title_label.pack(side="left")
-    tk.Label(header, text="DEMO" if demo else pc_name(), bg=APP_BG, fg=TEXT_MUTED,
-             font=font(16)).pack(side="left", padx=(16, 0), pady=(10, 0))
-    settings_button = tk.Label(header, text="Settings", bg=SURFACE_2, fg=TEXT, font=font(16),
-                               padx=16, pady=7, cursor="hand2")
-    settings_button.pack(side="right", padx=(18, 0))
-    clock = tk.Label(header, text="", bg=APP_BG, fg=TEXT, font=font(22))
-    clock.pack(side="right", padx=(22, 0))
-    pill = tk.Canvas(header, height=48, width=320, bg=APP_BG, highlightthickness=0)
+    def flat_button(parent, text, command, bg, fg, border, hover, px=15):
+        """A square, outlined button that looks the same on Windows and macOS."""
+        button = tk.Label(parent, text=text, bg=bg, fg=fg, font=font(S(px)), padx=S(16),
+                          pady=S(8), cursor="hand2", highlightthickness=1,
+                          highlightbackground=border, highlightcolor=border)
+        button.bind("<Button-1>", lambda _e: command())
+        button.bind("<Enter>", lambda _e: button.config(bg=hover))
+        button.bind("<Leave>", lambda _e: button.config(bg=bg))
+        return button
+
+    # ---- header: the maroon band ------------------------------------------
+    header = tk.Frame(root, bg=MAROON)
+    header.pack(fill="x")
+    inner = tk.Frame(header, bg=MAROON)
+    inner.pack(fill="x", padx=S(32), pady=S(14))
+    names = tk.Frame(inner, bg=MAROON)
+    names.pack(side="left", fill="y")
+    full_title = str(config.get("title", "Lab Environment Monitor"))
+    lab, _sep, program = full_title.rpartition(" - ")
+    if lab:                            # "Lab Environment Monitor - Lab 1": the lab leads
+        lab, program = program, lab
+    else:
+        lab, program = full_title, ""
+    title_row = tk.Frame(names, bg=MAROON)
+    title_row.pack(anchor="w")
+    tk.Label(title_row, text=lab, bg=MAROON, fg=WHITE, font=font(S(30), True)).pack(side="left")
+    if program:
+        tk.Label(title_row, text=f"|   {program}", bg=MAROON, fg=WHITE,
+                 font=font(S(18))).pack(side="left", padx=(S(14), 0), pady=(S(6), 0))
+    where = "DEMO: SIMULATED DATA" if demo else pc_name().upper()
+    tk.Label(names, text=f"CENTER FOR PACKAGING AND UNIT LOAD DESIGN{SEP}VIRGINIA TECH{SEP}{where}",
+             bg=MAROON, fg=ON_MAROON_MUTED, font=font(S(11))).pack(anchor="w")
+
+    def open_settings(_event=None) -> None:
+        open_settings_window(root, config, config_path, demo, saved)
+
+    def switch_theme() -> None:
+        state["result"] = "retheme"
+        root.after(10, close_window)     # after this click has finished being handled
+
+    settings_button = flat_button(inner, "Settings", open_settings, MAROON, WHITE,
+                                  ON_MAROON_MUTED, MAROON_DARK)
+    settings_button.pack(side="right", padx=(S(10), 0))
+    theme_button = flat_button(inner, "Dark" if C is THEMES["light"] else "Light",
+                               switch_theme, MAROON, WHITE, ON_MAROON_MUTED, MAROON_DARK)
+    theme_button.pack(side="right", padx=(S(10), 0))
+    clock_box = tk.Frame(inner, bg=MAROON)
+    clock_box.pack(side="right", padx=(S(24), S(14)))
+    clock = tk.Label(clock_box, text="", bg=MAROON, fg=WHITE, font=font(S(30), True))
+    clock.pack(anchor="e")
+    date_label = tk.Label(clock_box, text="", bg=MAROON, fg=ON_MAROON_MUTED, font=font(S(13)))
+    date_label.pack(anchor="e")
+    pill = tk.Canvas(inner, height=S(48), width=S(320), bg=MAROON, highlightthickness=0)
     pill.pack(side="right")
+    tk.Frame(root, bg=BURNT_ORANGE, height=S(2)).pack(fill="x")
 
     notice_text = str(config.get("notice") or "").strip()
     if notice_text:
-        notice = tk.Frame(root, bg=SURFACE_2)
-        notice.pack(fill="x", padx=24, pady=(0, 10))
-        tk.Frame(notice, bg=SERIES["relative_humidity"], width=6).pack(side="left", fill="y")
-        notice_label = tk.Label(notice, text=notice_text, bg=SURFACE_2, fg=TEXT, font=font(20),
-                                anchor="w", justify="left", padx=16, pady=10)
+        notice = tk.Frame(root, bg=C["tile"])
+        notice.pack(fill="x", padx=S(32), pady=(S(20), 0))
+        tk.Frame(notice, bg=BURNT_ORANGE, width=S(8), height=S(8)).pack(
+            side="left", padx=(S(18), 0))
+        notice_label = tk.Label(notice, text=notice_text, bg=C["tile"], fg=C["ink"],
+                                font=font(S(19)), anchor="w", justify="left", padx=S(14),
+                                pady=S(12))
         notice_label.pack(side="left", fill="x", expand=True)
-        notice.bind("<Configure>", lambda e: notice_label.config(wraplength=max(200, e.width - 60)))
+        notice.bind("<Configure>", lambda e: notice_label.config(
+            wraplength=max(S(200), e.width - S(70))))
 
-    # ---- footer ------------------------------------------------------------
-    footer = tk.Frame(root, bg=APP_BG)
-    footer.pack(side="bottom", fill="x", padx=24, pady=(2, 12))
-    save_label = tk.Label(footer, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(13))
+    # ---- footer: a dashed detail line, then what is being saved -----------
+    footer = tk.Frame(root, bg=C["bg"])
+    footer.pack(side="bottom", fill="x", padx=S(32), pady=(0, S(12)))
+    rule = tk.Canvas(footer, height=S(2), bg=C["bg"], highlightthickness=0)
+    rule.pack(fill="x", pady=(0, S(10)))
+    rule.bind("<Configure>", lambda e: (rule.delete("all"), rule.create_line(
+        0, 1, e.width, 1, fill=C["line"], dash=(S(5), S(4)))))
+    tk.Frame(footer, bg=BURNT_ORANGE, width=S(6), height=S(6)).pack(side="left", padx=(0, S(10)))
+    save_label = tk.Label(footer, text="", bg=C["bg"], fg=C["muted"], font=font(S(13)))
     save_label.pack(side="left")
-    hint_label = tk.Label(footer, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(13))
+    hint_label = tk.Label(footer, text="", bg=C["bg"], fg=C["muted"], font=font(S(13)))
     hint_label.pack(side="right")
 
-    body = tk.Frame(root, bg=APP_BG)
-    body.pack(fill="both", expand=True, padx=16)
+    body = tk.Frame(root, bg=C["bg"])
+    body.pack(fill="both", expand=True, padx=S(20), pady=(S(12), 0))
 
     # ---- overview: one tile per point --------------------------------------
-    overview = tk.Frame(body, bg=APP_BG)
+    overview = tk.Frame(body, bg=C["bg"])
     count = len(points)
     columns = {1: 1, 2: 2, 3: 3, 4: 2}.get(count, 3 if count <= 6 else 4)
     rows = max(1, math.ceil(count / columns))
     tiles = []
+
+    def hover_tile(index: Optional[int]) -> None:
+        previous, state["hover_tile"] = state["hover_tile"], index
+        for i in {previous, index} - {None}:
+            draw_tile(i)
+
     for index in range(count):
-        tile = tk.Canvas(overview, bg=APP_BG, highlightthickness=0, cursor="hand2")
-        tile.grid(row=index // columns, column=index % columns, sticky="nsew", padx=8, pady=8)
+        tile = tk.Canvas(overview, bg=C["bg"], highlightthickness=0, cursor="hand2")
+        tile.grid(row=index // columns, column=index % columns, sticky="nsew",
+                  padx=S(12), pady=S(12))
         tile.bind("<Button-1>", lambda _e, i=index: show_detail(i))
         tile.bind("<Configure>", lambda _e, i=index: draw_tile(i))
+        tile.bind("<Enter>", lambda _e, i=index: hover_tile(i))
+        tile.bind("<Leave>", lambda _e: hover_tile(None))
         tiles.append(tile)
     for column in range(columns):
         overview.columnconfigure(column, weight=1, uniform="col")
@@ -1168,7 +1315,7 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         overview.rowconfigure(row, weight=1, uniform="row")
     if not points:
         tk.Label(overview, text="No measurement points yet.\nOpen Settings to add one.",
-                 bg=APP_BG, fg=TEXT_MUTED, font=font(24)).grid(row=0, column=0, pady=120)
+                 bg=C["bg"], fg=C["muted"], font=font(S(24))).grid(row=0, column=0, pady=S(120))
         overview.columnconfigure(0, weight=1)
 
     def quantities_for(point: dict) -> list[str]:
@@ -1199,7 +1346,7 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         return bool(band and band[1] is not None and current
                     and abs(current[1] - band[0]) > band[1])
 
-    def draw_spark(canvas, x0, y0, x1, y1, point, quantity, label_px):
+    def draw_spark(canvas, x0, y0, x1, y1, point, quantity, label_px, faded, short=False):
         now = time.time()
         since = now - tile_hours * 3600
         times, values = store.get(point["name"], quantity, since)
@@ -1209,14 +1356,16 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         if times:
             low_v, high_v = min(values), max(values)
             dec = point_decimals(point) if quantity == "temperature" else 1
-            label = f"{QUANTITY_NAME[quantity]}, {tile_hours:g} h:  {low_v:.{dec}f} to {high_v:.{dec}f} {unit}"
+            label = (f"Last {tile_hours:g} h:  " if short else
+                     f"{QUANTITY_NAME[quantity]}, last {tile_hours:g} h:  ") + \
+                f"{low_v:.{dec}f} to {high_v:.{dec}f} {unit}"
         else:
-            label = f"{QUANTITY_NAME[quantity]}: no readings in {tile_hours:g} h"
-        canvas.create_text(x0, y0, text=label, font=label_font, fill=TEXT_MUTED, anchor="nw")
-        y0 += label_font.metrics("linespace") + 4
+            label = f"{'' if short else QUANTITY_NAME[quantity] + ': '}no readings in {tile_hours:g} h"
+        canvas.create_text(x0, y0, text=label, font=label_font, fill=C["muted"], anchor="nw")
+        y0 += label_font.metrics("linespace") + S(4)
         if y1 - y0 < 12:
             return
-        canvas.create_line(x0, y1, x1, y1, fill=HAIRLINE)
+        canvas.create_line(x0, y1, x1, y1, fill=C["line"])
         bounds = list(values) + [s[2] for s in segments] + [s[3] for s in segments]
         if not bounds:
             return
@@ -1232,26 +1381,27 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
 
         for start, end, band_low, band_high in segments:
             canvas.create_rectangle(X(max(start, since)), Y(band_high), X(end), Y(band_low),
-                                    fill=BAND, outline="")
+                                    fill=C["band"], outline="")
         if not times:
             return
         step = max(1, len(times) // max(1, int(x1 - x0)))
         gap = max(3 * float(point.get("interval_s", 30)), 90.0) * step
         line, previous = [], None
-        color = SERIES[quantity]
+        color = C["faded"] if faded else SERIES[quantity]
+        width = max(2, S(2))
         for epoch, value in zip(times[::step], values[::step]):
             if previous is not None and epoch - previous > gap:
                 if len(line) >= 4:
-                    canvas.create_line(*line, fill=color, width=2, capstyle="round",
-                                       joinstyle="round")
+                    canvas.create_line(*line, fill=color, width=width, joinstyle="round")
                 line = []
             line += [X(epoch), Y(value)]
             previous = epoch
         line += [X(times[-1]), Y(values[-1])]
         if len(line) >= 4:
-            canvas.create_line(*line, fill=color, width=2, capstyle="round", joinstyle="round")
-        lx, ly = X(times[-1]), Y(values[-1])
-        canvas.create_oval(lx - 4, ly - 4, lx + 4, ly + 4, fill=color, outline=SURFACE, width=2)
+            canvas.create_line(*line, fill=color, width=width, joinstyle="round")
+        lx, ly, r = X(times[-1]), Y(values[-1]), S(4)
+        canvas.create_rectangle(lx - r, ly - r, lx + r, ly + r, fill=color, outline=C["tile"],
+                                width=max(1, S(2)))
 
     def draw_tile(index: int) -> None:
         canvas = tiles[index]
@@ -1262,68 +1412,88 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         point = points[index]
         name = point["name"]
         kind, _icon, label = statuses[index]
-        color = STATUS_COLOR[kind]
         alert = kind in ("warning", "critical")
-        pad = max(16, int(min(W, H) * 0.055))
-        round_rect(canvas, 2, 2, W - 2, H - 2, 18, fill=SURFACE,
-                   outline=color if alert else HAIRLINE, width=4 if alert else 1)
+        idle = kind == "idle"
+        stale = kind in ("critical", "idle")
+        pad = max(S(16), int(min(W, H) * 0.06))
 
-        # status band: filled when something is wrong, so it shows across a room
-        band_h = max(38, int(H * 0.12))
+        # square tile; a point that is not plugged in is only an outline
+        if idle:
+            canvas.create_rectangle(1, 1, W - 1, H - 1, fill=C["bg"], outline=C["faded"],
+                                    dash=(S(5), S(4)))
+        else:
+            canvas.create_rectangle(0, 0, W, H, fill=C["tile"], outline="")
+        if state["hover_tile"] == index:
+            w = S(2)
+            canvas.create_rectangle(w / 2, w / 2, W - w / 2, H - w / 2, outline=BURNT_ORANGE,
+                                    width=w)
+
+        # status strip: filled only when something is wrong
+        band_h = max(S(34), int(H * 0.11))
         if alert:
-            top_rect(canvas, 2, 2, W - 2, band_h, 18, fill=color, outline=color)
+            canvas.create_rectangle(0, 0, W, band_h, fill=STATUS_FILL[kind], outline="")
             ink = ON_STATUS[kind]
         else:
-            if kind == "good":
-                top_rect(canvas, 2, 2, W - 2, 8, 18, fill=color, outline=color)
-            ink = TEXT if kind == "good" else TEXT_MUTED
-        icon = int(band_h * 0.42)
-        draw_icon(canvas, pad, (band_h - icon) / 2 + 2, icon, kind, ink if alert else color,
-                  hole=color if alert else SURFACE)
-        head_font, head = fit(status_headline(kind, label), band_h * 0.42, True,
-                              W - 2 * pad - icon - 12)
-        canvas.create_text(pad + icon + 12, band_h / 2 + 2, text=head, font=head_font,
+            if not idle:
+                canvas.create_line(0, band_h, W, band_h, fill=C["line"])
+            ink = C["muted"]
+        icon = max(S(9), int(band_h * 0.3))
+        draw_icon(canvas, pad, (band_h - icon) / 2, icon, kind,
+                  ink if alert else (C["ink"] if kind == "good" else C["muted"]),
+                  hole=STATUS_FILL.get(kind, C["tile"]))
+        share = state["shares"].get(name)
+        right = f"In range {share * 100:.0f}% of {tile_hours:g} h" if share is not None else ""
+        strip_px = max(S(12), min(int(band_h * 0.36), S(19)))
+        right_font = font(strip_px)
+        right_w = right_font.measure(right) + S(16) if right else 0
+        if right:
+            canvas.create_text(W - pad, band_h / 2, text=right, font=right_font, fill=ink,
+                               anchor="e")
+        head_font, head = fit(status_headline(kind, label), strip_px, True,
+                              W - 2 * pad - icon - S(12) - right_w)
+        canvas.create_text(pad + icon + S(12), band_h / 2, text=head, font=head_font,
                            fill=ink, anchor="w")
 
         # name and what is going on
-        y = band_h + pad * 0.7
-        name_px = max(16, min(int(H * 0.08), 44))
+        y = band_h + pad * 0.75
+        name_px = max(S(16), min(int(H * 0.075), S(40)))
         name_font, name_text = fit(name, name_px, True, W - 2 * pad)
-        canvas.create_text(pad, y, text=name_text, font=name_font, fill=TEXT, anchor="nw")
+        canvas.create_text(pad, y, text=name_text, font=name_font,
+                           fill=C["muted"] if idle else C["heading"], anchor="nw")
         y += name_font.metrics("linespace")
         activity = describe_activity(point, pollers[index].info)
         if activity:
             act_font, act_text = fit(activity, name_px * 0.6, False, W - 2 * pad)
-            canvas.create_text(pad, y + 2, text=act_text, font=act_font, fill=TEXT_MUTED,
+            canvas.create_text(pad, y + S(2), text=act_text, font=act_font, fill=C["muted"],
                                anchor="nw")
-            y += act_font.metrics("linespace") + 2
+            y += act_font.metrics("linespace") + S(2)
 
-        footer_h = max(22, int(H * 0.07))
-        sparks = H >= 330
-        spark_h = int(H * 0.30) if sparks else 0
+        footer_h = max(S(22), int(H * 0.07))
+        sparks = H >= S(250)
+        spark_h = int(H * (0.3 if H >= S(330) else 0.26)) if sparks else 0
         values_top = y + pad * 0.5
         values_bottom = H - pad * 0.6 - footer_h - spark_h - (pad * 0.4 if sparks else 0)
 
         # big numbers
         shown = quantities_for(point)
-        stale = kind in ("critical", "idle")
         column_w = (W - 2 * pad) / len(shown)
-        caption_px = max(12, min(int(H * 0.042), 22))
+        caption_px = max(S(12), min(int(H * 0.04), S(20)))
         caption_font = font(caption_px)
         latest_temp = store.latest(name, "temperature")
+        side_by_side = False
         if latest_temp is None:
-            message = "--" if kind == "idle" else "No reading"
-            detail = ("Plug it in to read it" if kind == "idle"
+            message = "--" if idle else "No reading"
+            detail = ("Plug it in to read it" if idle
                       else pollers[index].last_error or "waiting for the first reading")
             big_font, message = fit(message, min(values_bottom - values_top, H * 0.16) * 0.8,
                                     True, W - 2 * pad)
-            canvas.create_text(pad, values_top, text=message, font=big_font, fill=TEXT_MUTED,
+            canvas.create_text(pad, values_top, text=message, font=big_font, fill=C["faded"],
                                anchor="nw")
             if detail:
                 detail = detail[0].upper() + detail[1:]
                 d_font, detail = fit(detail, caption_px, False, W - 2 * pad)
                 canvas.create_text(pad, values_top + big_font.metrics("linespace"),
-                                   text=detail, font=d_font, fill=TEXT_MUTED, anchor="nw")
+                                   text=detail, font=d_font, fill=C["muted"], anchor="nw")
         else:
             texts = []
             for quantity in shown:
@@ -1336,7 +1506,7 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
             def largest(px: float, width: float) -> float:
                 """Largest number size up to px that fits every value in the width."""
                 while px > 18 and any(
-                        font(px, True).measure(t) + font(px * 0.42, True).measure(UNIT_SHORT[q])
+                        font(px, True).measure(t) + font(px * 0.4).measure(UNIT_SHORT[q])
                         + 10 > width - 12 for t, q in zip(texts, shown)):
                     px *= 0.94
                 return px
@@ -1351,103 +1521,122 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
                 if stacked_px >= side_px:
                     value_px = stacked_px
                     places = [(pad, values_top + n * row_h, W - 2 * pad) for n in range(2)]
-            value_font, unit_font = font(value_px, True), font(value_px * 0.42, True)
+            side_by_side = len(places) == 2 and places[0][1] == places[1][1]
+            value_font, unit_font = font(value_px, True), font(value_px * 0.4)
             ascent = value_font.metrics("ascent")
             captions = []
             for quantity in shown:
                 note = band_note(point, quantity)
-                captions.append(QUANTITY_NAME[quantity] + (f"  ·  {note}" if note else ""))
-            # one caption size for every number on the tile
-            cap_px = caption_px
-            while cap_px > 11 and any(font(cap_px).measure(c) + caption_px * 1.8 > w - 12
+                captions.append(QUANTITY_NAME[quantity] + (f"{SEP}{note}" if note else ""))
+            cap_px = caption_px          # one caption size for every number on the tile
+            while cap_px > 11 and any(font(cap_px, True).measure(c) + caption_px * 1.8 > w - 12
                                       for c, (_x, _y, w) in zip(captions, places)):
                 cap_px -= 1
             for (x, top, width), quantity, text, caption in zip(places, shown, texts, captions):
-                fill = TEXT_MUTED if stale else TEXT
+                fill = C["faded"] if stale else C["ink"]
                 y0 = top - value_px * 0.12
                 canvas.create_text(x, y0, text=text, font=value_font, fill=fill, anchor="nw")
-                canvas.create_text(x + value_font.measure(text) + 6, y0 + ascent * 0.18,
-                                   text=UNIT_SHORT[quantity], font=unit_font, fill=fill,
-                                   anchor="nw")
+                canvas.create_text(x + value_font.measure(text) + S(6),
+                                   y0 + ascent - unit_font.metrics("ascent"),
+                                   text=UNIT_SHORT[quantity], font=unit_font,
+                                   fill=C["faded"] if stale else C["muted"], anchor="nw")
                 cy = y0 + value_font.metrics("linespace") * 0.92
                 cx = x
-                if quantity_outside(point, quantity) and not stale:
-                    tri = caption_px * 0.9
+                outside = quantity_outside(point, quantity) and not stale
+                if outside:
+                    tri = caption_px * 0.85
                     draw_icon(canvas, cx, cy + (cap_h - tri) / 2, tri, "warning",
-                              STATUS_COLOR["warning"], SURFACE)
-                    cx += tri + 8
-                c_font, caption = fit(caption, cap_px, False, width - (cx - x) - 12)
-                canvas.create_text(cx, cy, text=caption, font=c_font, fill=TEXT_MUTED,
-                                   anchor="nw")
+                              C["warn_mark"], C["tile"])
+                    cx += tri + S(8)
+                c_font, caption = fit(caption, cap_px, outside, width - (cx - x) - 12)
+                canvas.create_text(cx, cy, text=caption, font=c_font,
+                                   fill=C["ink"] if outside else C["muted"], anchor="nw")
 
         # trend lines for the last hours, with the allowed band shaded
-        if sparks:
-            with_data = [q for q in shown if store.get(name, q, time.time() - tile_hours * 3600)[0]]
-            spark_quantities = with_data or shown
+        with_data = [q for q in shown if store.get(name, q, time.time() - tile_hours * 3600)[0]]
+        if sparks and with_data:
+            spark_quantities = with_data
             top = H - pad * 0.6 - footer_h - spark_h
-            gap = pad * 0.5
-            each = (spark_h - gap * (len(spark_quantities) - 1)) / len(spark_quantities)
-            for n, quantity in enumerate(spark_quantities):
-                y0 = top + n * (each + gap)
-                draw_spark(canvas, pad, y0, W - pad, y0 + each - 4, point, quantity,
-                           max(11, min(int(H * 0.034), 17)))
+            label_px = max(S(11), min(int(H * 0.032), S(16)))
+            if side_by_side and spark_quantities == shown:
+                # each trend under its own number
+                for n, quantity in enumerate(shown):
+                    x0 = pad + n * column_w
+                    draw_spark(canvas, x0, top, x0 + column_w - S(24), H - pad * 0.6 - footer_h - 4,
+                               point, quantity, label_px, stale, short=True)
+            else:
+                gap = pad * 0.5
+                each = (spark_h - gap * (len(spark_quantities) - 1)) / len(spark_quantities)
+                for n, quantity in enumerate(spark_quantities):
+                    y0 = top + n * (each + gap)
+                    draw_spark(canvas, pad, y0, W - pad, y0 + each - 4, point, quantity,
+                               label_px, stale)
 
-        # footer: freshness and how much of the period was in range
-        foot_font = font(max(12, min(int(H * 0.036), 18)))
+        # footer: freshness and the device
+        foot_font = font(max(S(12), min(int(H * 0.034), S(17))))
         fy = H - pad * 0.6 - footer_h / 2
-        share = state["shares"].get(name)
-        right = f"In range {share * 100:.0f}% of {tile_hours:g} h" if share is not None else ""
-        right_w = foot_font.measure(right) + (20 if right else 0)
-        if right:
-            canvas.create_text(W - pad, fy, text=right, font=foot_font,
-                               fill=TEXT if share >= 0.995 else TEXT_MUTED, anchor="e")
         left_parts = []
         if latest_temp is not None:
             left_parts.append(f"Updated {ago(latest_temp[0])}")
         if point.get("device"):
             left_parts.append(point["device"])
         foot_px = -int(foot_font.cget("size"))
-        room = W - 2 * pad - right_w
-        while len(left_parts) > 1 and foot_font.measure("  ·  ".join(left_parts)) > room:
+        room = W - 2 * pad
+        while len(left_parts) > 1 and foot_font.measure(SEP.join(left_parts)) > room:
             left_parts.pop()          # drop the device name before cutting text short
-        left_font, left = fit("  ·  ".join(left_parts), foot_px, False, room, min_px=foot_px)
-        canvas.create_text(pad, fy, text=left, font=left_font, fill=TEXT_MUTED, anchor="w")
+        left_font, left = fit(SEP.join(left_parts), foot_px, False, room, min_px=foot_px)
+        canvas.create_text(pad, fy, text=left, font=left_font, fill=C["muted"], anchor="w")
 
     def draw_pill() -> None:
+        """Overall state in the maroon band: a filled block only when something is wrong."""
         kind, text, extra = overall_summary([s[0] for s in statuses])
         pill.delete("all")
-        text_font, extra_font = font(21, True), font(16)
-        h = 48
-        w = 18 + 20 + 12 + text_font.measure(text) + 20
-        extra_w = extra_font.measure(extra) + 18 if extra else 0
+        text_font, extra_font = font(S(19), True), font(S(15))
+        h, icon = S(46), S(16)
+        filled = kind in STATUS_FILL
+        ink = ON_STATUS[kind] if filled else WHITE
+        w = S(16) + icon + S(12) + text_font.measure(text) + S(18)
+        extra_w = extra_font.measure(extra) + S(18) if extra else 0
         pill.config(width=w + extra_w, height=h)
-        round_rect(pill, 1, 1, w - 1, h - 1, 22, fill=STATUS_COLOR[kind],
-                   outline=STATUS_COLOR[kind])
-        draw_icon(pill, 18, (h - 20) / 2, 20, kind, ON_STATUS[kind], STATUS_COLOR[kind])
-        pill.create_text(18 + 20 + 12, h / 2, text=text, font=text_font, fill=ON_STATUS[kind],
+        if filled:
+            pill.create_rectangle(0, 0, w, h, fill=STATUS_FILL[kind], outline="")
+        draw_icon(pill, S(16), (h - icon) / 2, icon, kind, ink, STATUS_FILL.get(kind, MAROON))
+        pill.create_text(S(16) + icon + S(12), h / 2, text=text, font=text_font, fill=ink,
                          anchor="w")
         if extra:
-            pill.create_text(w + 14, h / 2, text=extra, font=extra_font, fill=TEXT_MUTED,
-                             anchor="w")
+            pill.create_text(w + S(16), h / 2, text=extra, font=extra_font,
+                             fill=ON_MAROON_MUTED, anchor="w")
 
     # ---- detail: the full chart for one point ------------------------------
-    detail = tk.Frame(body, bg=APP_BG)
-    detail_top = tk.Frame(detail, bg=APP_BG)
-    detail_top.pack(fill="x", padx=8, pady=(4, 10))
-    back_button = tk.Label(detail_top, text="‹  All points", bg=SURFACE_2, fg=TEXT,
-                           font=font(16), padx=16, pady=7, cursor="hand2")
-    back_button.pack(side="left")
-    back_button.bind("<Button-1>", lambda _e: show_overview())
-    detail_name = tk.Label(detail_top, text="", bg=APP_BG, fg=TEXT, font=font(26, True))
-    detail_name.pack(side="left", padx=(20, 14))
-    detail_status = tk.Canvas(detail_top, height=40, width=300, bg=APP_BG, highlightthickness=0)
-    detail_status.pack(side="left")
-    detail_values = tk.Label(detail_top, text="", bg=APP_BG, fg=TEXT, font=font(26, True))
-    detail_values.pack(side="right")
-    detail_activity = tk.Label(detail, text="", bg=APP_BG, fg=TEXT_MUTED, font=font(15),
+    detail = tk.Frame(body, bg=C["bg"])
+    detail_top = tk.Frame(detail, bg=C["bg"])
+    detail_top.pack(fill="x", padx=S(12), pady=(S(8), 0))
+    back_button = flat_button(detail_top, "‹   All points", lambda: show_overview(), C["bg"],
+                              C["ink"], C["line"], C["press"])
+    back_button.pack(side="left", anchor="n", pady=(S(4), 0))
+    corner = tk.Canvas(detail_top, width=S(26), height=S(26), bg=C["bg"], highlightthickness=0)
+    corner.pack(side="left", anchor="n", padx=(S(24), 0))
+    corner.create_line(1, S(26), 1, 1, S(26), 1, fill=BURNT_ORANGE, width=S(2))
+    title_col = tk.Frame(detail_top, bg=C["bg"])
+    title_col.pack(side="left", fill="x", expand=True, pady=(S(6), 0))
+    title_line = tk.Frame(title_col, bg=C["bg"])
+    title_line.pack(anchor="w")
+    detail_name = tk.Label(title_line, text="", bg=C["bg"], fg=C["heading"], font=font(S(30), True))
+    detail_name.pack(side="left")
+    detail_status = tk.Canvas(title_line, height=S(30), width=S(300), bg=C["bg"],
+                              highlightthickness=0)
+    detail_status.pack(side="left", padx=(S(16), 0))
+    detail_activity = tk.Label(title_col, text="", bg=C["bg"], fg=C["muted"], font=font(S(15)),
                                anchor="w")
-    detail_foot = tk.Frame(detail, bg=APP_BG)
-    detail_foot.pack(side="bottom", fill="x", padx=8, pady=(8, 2))
+    detail_activity.pack(anchor="w", pady=(S(2), 0))
+    detail_values = tk.Canvas(detail_top, height=S(52), width=S(300), bg=C["bg"],
+                              highlightthickness=0)
+    detail_values.pack(side="right", anchor="n")
+
+    controls = tk.Frame(detail, bg=C["bg"])
+    controls.pack(fill="x", padx=S(12), pady=(S(18), S(6)))
+    segments_box = tk.Frame(controls, bg=C["line"], padx=1, pady=1)
+    segments_box.pack(side="left")
     buttons = {}
 
     def set_hours(hours: int) -> None:
@@ -1457,24 +1646,53 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
 
     for hours in (1, 24, 48):
         # labels rather than native buttons, so the selected one looks the same everywhere
-        button = tk.Label(detail_foot, text=f"Last {hours} h", font=font(15), padx=16, pady=6,
-                          cursor="hand2")
+        button = tk.Label(segments_box, text=f"{hours} h", font=font(S(15)), padx=S(20),
+                          pady=S(8), cursor="hand2")
         button.bind("<Button-1>", lambda _e, h=hours: set_hours(h))
-        button.pack(side="left", padx=(0, 8))
+        button.pack(side="left", padx=(0, 1) if hours != 48 else 0)
         buttons[hours] = button
-    readout = tk.Label(detail_foot, text="", bg=APP_BG, fg=TEXT, font=font(15))
-    readout.pack(side="left", padx=(16, 0))
-    chart_frame = tk.Frame(detail, bg=SURFACE, highlightthickness=1, highlightbackground=HAIRLINE)
-    chart_frame.pack(fill="both", expand=True, padx=8)
-    figure = Figure(figsize=(10, 5), dpi=100, facecolor=SURFACE)
+    readout = tk.Frame(controls, bg=C["bg"])
+    readout.pack(side="right")
+    readout_parts = []
+    readout_time = tk.Label(readout, text="", bg=C["bg"], fg=C["muted"], font=font(S(15)))
+    readout_time.pack(side="left")
+    for quantity in QUANTITIES:
+        mark = tk.Frame(readout, bg=SERIES[quantity], width=S(10), height=S(10))
+        value = tk.Label(readout, text="", bg=C["bg"], fg=C["ink"], font=font(S(15)))
+        readout_parts.append((quantity, mark, value))
+    readout_idle = f"Point at the chart to read a value{SEP}arrow keys: other points{SEP}Esc: back"
+
+    def set_readout(when: Optional[datetime], values: dict) -> None:
+        for _q, mark, value in readout_parts:
+            mark.pack_forget()
+            value.pack_forget()
+        if when is None:
+            readout_time.config(text=readout_idle)
+            return
+        readout_time.config(text=f"{when:%a %H:%M}" + ("" if values else "     no reading"))
+        for quantity, mark, value in readout_parts:
+            if quantity in values:
+                mark.pack(side="left", padx=(S(18), S(6)))
+                value.config(text=values[quantity])
+                value.pack(side="left")
+
+    chart_frame = tk.Frame(detail, bg=C["bg"])
+    chart_frame.pack(fill="both", expand=True)
+    figure = Figure(figsize=(10, 5), dpi=96 * ui, facecolor=C["bg"])
     axes = {"temperature": figure.add_subplot(2, 1, 1)}
     axes["relative_humidity"] = figure.add_subplot(2, 1, 2, sharex=axes["temperature"])
-    figure.subplots_adjust(left=0.06, right=0.95, top=0.93, bottom=0.08, hspace=0.32)
     canvas = FigureCanvasTkAgg(figure, master=chart_frame)
-    canvas.get_tk_widget().configure(bg=SURFACE, highlightthickness=0)
-    canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=6)
-    readout_idle = ("Move the pointer over the chart to read a value.   "
-                    "Arrow keys: other points.   Esc: back")
+    canvas.get_tk_widget().configure(bg=C["bg"], highlightthickness=0)
+    canvas.get_tk_widget().pack(fill="both", expand=True)
+
+    def fit_chart(event=None) -> None:
+        w = max(200, (event.width if event else canvas.get_tk_widget().winfo_width()))
+        h = max(200, (event.height if event else canvas.get_tk_widget().winfo_height()))
+        figure.subplots_adjust(left=S(64) / w, right=1 - S(82) / w, top=1 - S(34) / h,
+                               bottom=S(34) / h, hspace=S(78) / (h / 2))
+        canvas.draw_idle()
+
+    canvas.get_tk_widget().bind("<Configure>", fit_chart, add="+")
 
     def with_gaps(times: list[float], values: list[float], interval: float):
         """Break the line where readings are missing, so outages show as gaps."""
@@ -1495,10 +1713,11 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         now = time.time()
         since = now - state["hours"] * 3600
         interval = float(point.get("interval_s", 30))
-        state["hover_lines"] = []
+        state["hover_lines"], state["hover_dots"] = [], {}
+        font_props = {"family": chart_family}
         for quantity, axis in axes.items():
             axis.clear()
-            axis.set_facecolor(SURFACE)
+            axis.set_facecolor(C["bg"])
             times, values = store.get(point["name"], quantity, since)
             color = SERIES[quantity]
             low_high = []
@@ -1506,35 +1725,36 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
             for start, end, band_low, band_high in band_segments(point, store, quantity, since, now):
                 axis.fill_between([datetime.fromtimestamp(start), datetime.fromtimestamp(end)],
                                   [band_low, band_low], [band_high, band_high],
-                                  color="#ffffff", alpha=0.07, lw=0)
+                                  color=C["band"], lw=0, zorder=0)
                 low_high += [band_low, band_high]
             spec = (point.get("targets") or {}).get(quantity)
+            dashes = (0, (5, 4))
             if spec:
                 target, tol = float(spec["target"]), float(spec["tolerance"])
-                axis.axhline(target, color="#8a8a8a", lw=1, ls=(0, (4, 3)))
-                note = f"   target {target:g} ± {tol:g} (shaded)"
+                axis.axhline(target, color=C["setpoint"], lw=1, ls=dashes, zorder=1)
+                note = f"Target {target:g} ± {tol:g}, shaded"
             else:
                 sp_times, sp_values = store.get(point["name"], quantity + "_setpoint", since)
                 if sp_times:
                     sp_x, sp_y = with_gaps(sp_times, sp_values, interval)
                     sp_x.append(datetime.fromtimestamp(now))
                     sp_y.append(sp_y[-1])
-                    axis.plot(sp_x, sp_y, color="#8a8a8a", lw=1, ls=(0, (4, 3)),
-                              drawstyle="steps-post")
+                    axis.plot(sp_x, sp_y, color=C["setpoint"], lw=1, ls=dashes,
+                              drawstyle="steps-post", zorder=1)
                     low_high += [min(sp_values), max(sp_values)]
                     tol = (point.get("tolerances") or {}).get(quantity)
-                    note = f"   setpoint {sp_values[-1]:g}" + (
-                        f" ± {float(tol):g} (shaded)" if tol is not None else " (dashed)")
+                    note = f"Setpoint {sp_values[-1]:g}" + (
+                        f" ± {float(tol):g}, shaded" if tol is not None else ", dashed")
             dec = point_decimals(point) if quantity == "temperature" else 1
             if times:
                 xs, ys = with_gaps(times, values, interval)
-                axis.plot(xs, ys, color=color, lw=2, solid_capstyle="round",
-                          solid_joinstyle="round")
-                axis.plot([xs[-1]], [ys[-1]], marker="o", ms=7, color=color,
-                          markeredgecolor=SURFACE, markeredgewidth=1.5)
-                axis.annotate(f"{values[-1]:.{dec}f}", (xs[-1], ys[-1]), xytext=(9, 0),
-                              textcoords="offset points", va="center", fontsize=12,
-                              color=TEXT, annotation_clip=False)
+                axis.plot(xs, ys, color=color, lw=2.2, solid_capstyle="round",
+                          solid_joinstyle="round", zorder=3)
+                axis.annotate(f"{values[-1]:.{dec}f}", (xs[-1], ys[-1]), xytext=(10, 0),
+                              textcoords="offset points", va="center", ha="left",
+                              fontsize=11, fontweight="bold", color=WHITE,
+                              annotation_clip=False, fontfamily=chart_family,
+                              bbox={"boxstyle": "square,pad=0.35", "fc": color, "ec": "none"})
                 low_high += [min(values), max(values)]
             else:
                 empty = "No readings in this period"
@@ -1542,25 +1762,34 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
                         and store.latest(point["name"], "temperature") is not None:
                     empty = "This probe measures temperature only"
                 axis.text(0.5, 0.5, empty, transform=axis.transAxes, ha="center", va="center",
-                          color=TEXT_MUTED, fontsize=13)
+                          color=C["muted"], fontsize=13, **font_props)
             if low_high:
                 low, high = min(low_high), max(low_high)
                 pad = max((MIN_SPAN[quantity] - (high - low)) / 2.0, (high - low) * 0.15, 0.2)
                 axis.set_ylim(low - pad, high + pad)
             axis.set_xlim(datetime.fromtimestamp(since), datetime.fromtimestamp(now))
-            axis.set_title(CHART_TITLE[quantity] + note, loc="left", fontsize=13, color=TEXT,
-                           fontweight="bold", pad=8)
-            axis.grid(axis="y", color=HAIRLINE, lw=1)
+            axis.set_title(f"{CHART_TITLE[quantity]}  {UNIT_SHORT[quantity]}", loc="left",
+                           fontsize=13, color=C["ink"], fontweight="bold", pad=10, **font_props)
+            axis.set_title(note, loc="right", fontsize=11, color=C["muted"], pad=10, **font_props)
+            axis.grid(axis="y", color=C["grid"], lw=1)
             axis.set_axisbelow(True)
             for side in ("top", "right", "left"):
                 axis.spines[side].set_visible(False)
-            axis.spines["bottom"].set_color(HAIRLINE)
-            axis.tick_params(colors=TEXT_MUTED, labelsize=11, length=0)
+            axis.spines["bottom"].set_color(C["line"])
+            axis.tick_params(colors=C["muted"], labelsize=10.5, length=0, pad=6)
+            for label in axis.get_xticklabels() + axis.get_yticklabels():
+                label.set_fontfamily(chart_family)
             locator = mdates.AutoDateLocator(minticks=5, maxticks=9)
             axis.xaxis.set_major_locator(locator)
             axis.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator, show_offset=False))
-            line = axis.axvline(datetime.fromtimestamp(now), color="#8a8a8a", lw=1, visible=False)
+            line = axis.axvline(datetime.fromtimestamp(now), color=C["hover"], lw=1,
+                                visible=False, zorder=4)
+            dot, = axis.plot([], [], marker="s", ms=7, color=C["bg"], markeredgecolor=color,
+                             markeredgewidth=2, visible=False, zorder=5)
             state["hover_lines"].append(line)
+            state["hover_dots"][quantity] = dot
+        # the time axis is shared: label it once, under the lower chart
+        axes["temperature"].tick_params(labelbottom=False)
         canvas.draw_idle()
         state["dirty"] = False
         state["last_draw"] = now
@@ -1571,18 +1800,43 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         kind, _icon, label = statuses[index]
         detail_name.config(text=point["name"])
         detail_status.delete("all")
-        head_font = font(18, True)
+        head_font = font(S(13), True)
         head = status_headline(kind, label)
-        detail_status.config(width=head_font.measure(head) + 44)
-        draw_icon(detail_status, 4, 10, 20, kind, STATUS_COLOR[kind], SURFACE)
-        detail_status.create_text(34, 20, text=head, font=head_font, fill=TEXT, anchor="w")
-        parts = []
-        for quantity in ("temperature", "relative_humidity"):
+        icon, h = S(11), S(30)
+        width = S(12) + icon + S(10) + head_font.measure(head) + S(12)
+        detail_status.config(width=width, height=h)
+        if kind in STATUS_FILL:
+            detail_status.create_rectangle(0, 0, width, h, fill=STATUS_FILL[kind], outline="")
+            ink = ON_STATUS[kind]
+        else:
+            ink = C["muted"]
+        draw_icon(detail_status, S(12), (h - icon) / 2, icon, kind,
+                  ink if kind in STATUS_FILL else (C["ink"] if kind == "good" else C["muted"]),
+                  STATUS_FILL.get(kind, C["bg"]))
+        detail_status.create_text(S(12) + icon + S(10), h / 2, text=head, font=head_font,
+                                  fill=ink, anchor="w")
+        # current values: big number, small unit
+        detail_values.delete("all")
+        stale = kind in ("critical", "idle")
+        big, small = font(S(38), True), font(S(17))
+        x = 0
+        items = []
+        for quantity in QUANTITIES:
             latest = store.latest(point["name"], quantity)
             if latest:
                 dec = point_decimals(point) if quantity == "temperature" else 1
-                parts.append(f"{latest[1]:.{dec}f} {UNIT_SHORT[quantity]}")
-        detail_values.config(text="     ".join(parts), fg=TEXT_MUTED if kind in ("critical", "idle") else TEXT)
+                items.append((f"{latest[1]:.{dec}f}", UNIT_SHORT[quantity]))
+        total = sum(big.measure(n) + S(6) + small.measure(u) for n, u in items) \
+            + S(32) * max(0, len(items) - 1)
+        detail_values.config(width=max(1, total))
+        base = big.metrics("ascent") + S(4)
+        for number, unit in items:
+            detail_values.create_text(x, base, text=number, font=big, anchor="sw",
+                                      fill=C["faded"] if stale else C["ink"])
+            x += big.measure(number) + S(6)
+            detail_values.create_text(x, base - S(3), text=unit, font=small, anchor="sw",
+                                      fill=C["muted"])
+            x += small.measure(unit) + S(32)
         activity = describe_activity(point, pollers[index].info)
         extra = [activity] if activity else []
         if point.get("device"):
@@ -1590,25 +1844,30 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         latest = store.latest(point["name"], "temperature")
         if latest:
             extra.append(f"updated {ago(latest[0])}")
-        detail_activity.config(text="  ·  ".join(extra))
+        detail_activity.config(text=SEP.join(extra))
         for hours, button in buttons.items():
             active = hours == state["hours"]
-            button.config(bg=TEXT if active else SURFACE_2, fg=APP_BG if active else TEXT)
+            button.config(bg=MAROON if active else C["bg"], fg=WHITE if active else C["ink"],
+                          font=font(S(15), active))
 
     def on_move(event) -> None:
         lines = state.get("hover_lines", [])
+        dots = state.get("hover_dots", {})
         if event.inaxes is None or event.xdata is None:
-            for line in lines:
-                line.set_visible(False)
-            readout.config(text=readout_idle, fg=TEXT_MUTED)
+            for artist in lines + list(dots.values()):
+                artist.set_visible(False)
+            set_readout(None, {})
             canvas.draw_idle()
             return
         point = points[state["selected"]]
         when = mdates.num2date(event.xdata).replace(tzinfo=None)
         epoch = when.timestamp()
-        parts = [f"{when:%a %H:%M}"]
-        for quantity in ("temperature", "relative_humidity"):
+        found = {}
+        for quantity in QUANTITIES:
             times, values = store.get(point["name"], quantity, 0)
+            dot = dots.get(quantity)
+            if dot is not None:
+                dot.set_visible(False)
             if not times:
                 continue
             i = min(max(bisect_left(times, epoch), 0), len(times) - 1)
@@ -1616,12 +1875,14 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
                 i -= 1
             if abs(times[i] - epoch) <= 600:
                 dec = point_decimals(point) if quantity == "temperature" else 1
-                parts.append(f"{values[i]:.{dec}f} {UNIT_SHORT[quantity]}")
+                found[quantity] = f"{values[i]:.{dec}f} {UNIT_SHORT[quantity]}"
+                if dot is not None:
+                    dot.set_data([datetime.fromtimestamp(times[i])], [values[i]])
+                    dot.set_visible(True)
         for line in lines:
             line.set_xdata([when, when])
             line.set_visible(True)
-        readout.config(text="     ".join(parts) if len(parts) > 1 else f"{parts[0]}     no reading",
-                       fg=TEXT)
+        set_readout(when, found)
         canvas.draw_idle()
 
     class _Away:
@@ -1636,7 +1897,7 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         state["view"] = "overview"
         detail.pack_forget()
         overview.pack(fill="both", expand=True)
-        hint_label.config(text=f"v{__version__}   ·   click a tile for its chart   ·   F11 full screen")
+        hint_label.config(text=f"v{__version__}{SEP}click a tile for its chart{SEP}F11 full screen")
         refresh()
 
     def show_detail(index: int) -> None:
@@ -1647,9 +1908,8 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         state["dirty"] = True
         overview.pack_forget()
         detail.pack(fill="both", expand=True)
-        detail_activity.pack(fill="x", padx=10, pady=(0, 8), before=chart_frame)
-        readout.config(text=readout_idle, fg=TEXT_MUTED)
-        hint_label.config(text=f"v{__version__}   ·   F11 full screen")
+        set_readout(None, {})
+        hint_label.config(text=f"v{__version__}{SEP}F11 full screen")
         refresh()
 
     def on_escape(_event=None) -> None:
@@ -1686,11 +1946,6 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
         state["result"] = "restart"
         close_window()
 
-    def open_settings(_event=None) -> None:
-        open_settings_window(root, config, config_path, demo, saved)
-
-    settings_button.bind("<Button-1>", open_settings)
-
     # ---- updating ----------------------------------------------------------
     def refresh() -> None:
         statuses[:] = [point_status(p, store, pollers[i].last_error) for i, p in enumerate(points)]
@@ -1714,11 +1969,13 @@ def run_window(config: dict, store: Store, pollers: list[Poller],
                     state["dirty"] = True
         except queue.Empty:
             pass
-        clock.config(text=datetime.now().strftime("%a %d %b   %H:%M"))
+        now = datetime.now()
+        clock.config(text=f"{now:%H:%M}")
+        date_label.config(text=f"{now:%a} {now.day} {now:%b}")
         if demo:
             save_label.config(text="Demo: nothing is saved")
         elif syncer is not None:
-            save_label.config(text=f"Saving on this PC  ·  {syncer.status}")
+            save_label.config(text=f"Saving on this PC{SEP}{syncer.status}")
         else:
             save_label.config(text=f'Saving on this PC, in the "{store.data_dir.name}" folder')
         if state["view"] == "detail" and back_after > 0 \
@@ -1792,6 +2049,9 @@ def open_settings_window(root, config: dict, config_path: Optional[Path], demo: 
                                          if v == int(config.get("default_hours", 24))), "24 hours"))
     back_var = tk.StringVar(value=f"{float(config.get('overview_after_min', 3)):g}")
     full_var = tk.BooleanVar(value=bool(config.get("fullscreen", False)))
+    theme_choices = {"Light": "light", "Dark (for a wall screen)": "dark"}
+    theme_var = tk.StringVar(value=next(k for k, v in theme_choices.items()
+                                        if v == theme_name(config)))
 
     def row(parent, r, label, widget, hint=""):
         ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=(0, 12), pady=3)
@@ -1817,8 +2077,11 @@ def open_settings_window(root, config: dict, config_path: Optional[Path], demo: 
                                                    values=list(hours_choices), state="readonly"))
     row(general, 4, "Back to overview after", ttk.Entry(general, textvariable=back_var, width=8),
         "minutes without use (0 = never)")
+    row(general, 5, "Colours", ttk.Combobox(general, textvariable=theme_var, width=24,
+                                            values=list(theme_choices), state="readonly"),
+        "The Light/Dark button switches until restart")
     ttk.Checkbutton(general, text="Start in full screen", variable=full_var).grid(
-        row=5, column=1, sticky="w", pady=(4, 0))
+        row=6, column=1, sticky="w", pady=(4, 0))
 
     # ---- the measurement points -------------------------------------------
     frame = ttk.LabelFrame(outer, text="Measurement points", padding=12)
@@ -2109,6 +2372,7 @@ def open_settings_window(root, config: dict, config_path: Optional[Path], demo: 
                            "sync_dir": sync_var.get().strip(),
                            "default_hours": hours_choices.get(hours_var.get(), 24),
                            "overview_after_min": back, "fullscreen": bool(full_var.get()),
+                           "theme": theme_choices.get(theme_var.get(), "light"),
                            "points": new_points})
         try:
             save_config(config_path, new_config)
@@ -2138,6 +2402,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="close by itself after this long (used by the build's self-test)")
     parser.add_argument("--start-view", default="overview",
                         choices=("overview", "detail", "settings"), help=argparse.SUPPRESS)
+    parser.add_argument("--theme", choices=tuple(THEMES), default=None,
+                        help="light or dark display, overriding the settings file")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
@@ -2161,6 +2427,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not data_dir.is_absolute():
                 data_dir = base / data_dir
 
+        if args.theme:
+            config["theme"] = args.theme
         store = Store(data_dir)
         if args.demo:
             store.preload_demo(config["points"])
@@ -2196,8 +2464,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                     else:
                         print(f"{datetime.now():%H:%M:%S}  {name}: {pollers[index].last_error}")
             else:
-                result = run_window(config, store, pollers, syncer, events, args.demo,
-                                    args.exit_after, config_path, start_view)
+                while True:           # light/dark switch: redraw, keep logging
+                    result = run_window(config, store, pollers, syncer, events, args.demo,
+                                        args.exit_after, config_path, start_view)
+                    if result != "retheme":
+                        break
+                    config["theme"] = "dark" if theme_name(config) == "light" else "light"
+                    start_view = "overview"
         except KeyboardInterrupt:
             print("\nStopped.")
         finally:

@@ -45,7 +45,7 @@ jobs:
           }
 
       - name: Package LabMonitor.exe
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name LabMonitor lab_monitor.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name LabMonitor --add-data "fonts;fonts" lab_monitor.py
 
       - name: Test the packaged program against simulated devices
         timeout-minutes: 8

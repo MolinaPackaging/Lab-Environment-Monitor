@@ -29,6 +29,10 @@ TO CHANGE WHAT IT SHOWS: click Settings in the top right corner. You can
    device before saving. Saving restarts the display with the new settings.
    The previous settings file is kept as lab_monitor_config.json.bak.
 
+LIGHT OR DARK: the Dark / Light button at the top switches the colours
+   at once (dark reads better on a wall screen). To keep the choice after a
+   restart, set "Colours" in Settings.
+
 TO UPDATE: download the newer zip and replace ONLY LabMonitor.exe.
    Keep lab_monitor_config.json: it holds this PC's settings, including
    anything changed in Settings. The "data" folder is not touched.

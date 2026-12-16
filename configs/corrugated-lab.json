@@ -5,6 +5,7 @@
   "sync_minutes": 5,
   "default_hours": 24,
   "fullscreen": false,
+  "theme": "light",
   "points": [
     {
       "name": "Corrugated Lab room",

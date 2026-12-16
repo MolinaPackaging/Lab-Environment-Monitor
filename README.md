@@ -7,11 +7,19 @@ shows them on the lab PC as a dashboard meant to be read from across the room:
   not reading;
 - one tile per point, with large readings, its setpoint, what is happening in it
   (a note you write, plus "Profile running" read from the F4T), the last 24 hours
-  as trend lines, and the share of that time it stayed in range. A tile turns
-  amber when out of range and red when the device stops answering;
+  as trend lines, and the share of that time it stayed in range. A tile that is
+  fine stays plain; its top strip turns yellow when out of range and pink when
+  the device stops answering, each with its own mark (triangle, crossed square);
 - click a tile for its full chart over 1, 24 or 48 hours; it returns to the
   overview by itself after a few minutes;
-- a **Settings** screen for everything in the settings file.
+- a **Settings** screen for everything in the settings file;
+- a light look for a desk PC and a dark one for a wall screen, chosen in the
+  settings and switched on the spot with the **Dark** / **Light** button.
+
+The look follows the CPULD design system (Virginia Tech colours: a maroon band,
+burnt orange for small marks, Hokie Stone text). The program carries its own
+copy of the Rubik font in `fonts/` (SIL Open Font License, `fonts/OFL.txt`),
+used only by the program and never installed on the PC.
 
 The devices are never put on the university network. Each one is cabled
 directly to a lab PC, and that PC writes one CSV file per day. A copy of each
@@ -108,6 +116,7 @@ answers.
   "sync_minutes": 5,
   "default_hours": 24,
   "fullscreen": false,
+  "theme": "light",
   "points": [
     {
       "name": "Chamber 2 (walk-in)",
@@ -138,6 +147,7 @@ answers.
 
 Settings for the display as a whole:
 
+- `theme`: `light` (default) or `dark`, for a screen read from across the room.
 - `notice`: a line shown under the title, for everyone in the room.
 - `overview_after_min`: minutes without use before a chart goes back to the
   overview (default 3, 0 for never).

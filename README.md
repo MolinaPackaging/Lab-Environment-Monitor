@@ -1,8 +1,25 @@
 # Lab Environment Monitor
 
 Logs temperature and humidity from the chambers and rooms of the CPULD labs and
-shows them live on the lab PC: one card per measurement point, plus a chart of
-the last 1, 24 or 48 hours with the setpoint band.
+shows them on the lab PC as a dashboard meant to be read from across the room:
+
+- a banner at the top: **ALL 3 NORMAL**, or how many points are out of range or
+  not reading;
+- one tile per point, with large readings, its setpoint, what is happening in it
+  (a note you write, plus "Profile running" read from the F4T), the last 24 hours
+  as trend lines, and the share of that time it stayed in range. A tile that is
+  fine stays plain; its top strip turns yellow when out of range and pink when
+  the device stops answering, each with its own mark (triangle, crossed square);
+- click a tile for its full chart over 1, 24 or 48 hours; it returns to the
+  overview by itself after a few minutes;
+- a **Settings** screen for everything in the settings file;
+- a light look for a desk PC and a dark one for a wall screen, chosen in the
+  settings and switched on the spot with the **Dark** / **Light** button.
+
+The look follows the CPULD design system (Virginia Tech colours: a maroon band,
+burnt orange for small marks, Hokie Stone text). The program carries its own
+copy of the Rubik font in `fonts/` (SIL Open Font License, `fonts/OFL.txt`),
+used only by the program and never installed on the PC.
 
 The devices are never put on the university network. Each one is cabled
 directly to a lab PC, and that PC writes one CSV file per day. A copy of each
@@ -28,10 +45,12 @@ administrator, once per PC.
 ## How deployment is kept standard
 
 - **One program for every PC.** `lab_monitor.py` is the same everywhere.
-- **One settings file per lab**, kept here in `configs/`. Each release zips the
-  program with each settings file. To change what a lab reads, edit its file
-  here and publish a release; do not edit the copy on the PC, because the next
-  update replaces it.
+- **One starting settings file per lab**, kept here in `configs/`. Each release
+  zips the program with each of them, for setting up a PC.
+- **After that, each PC keeps its own settings**, changed with the Settings
+  screen (saving keeps the previous file as `.bak`). An update replaces only
+  `LabMonitor.exe`. When a PC's settings change for good, copy its
+  `lab_monitor_config.json` back into `configs/` so a rebuilt PC gets them.
 - **Adding a PC** means adding one file to `configs/`.
 
 | Settings file | PC | Reads |
@@ -97,6 +116,7 @@ answers.
   "sync_minutes": 5,
   "default_hours": 24,
   "fullscreen": false,
+  "theme": "light",
   "points": [
     {
       "name": "Chamber 2 (walk-in)",
@@ -123,6 +143,15 @@ answers.
 - `optional`: `true` for a probe that is only plugged in sometimes. It shows
   "Not connected" instead of a fault.
 - `decimals`: decimals shown and logged for that point (default 1).
+- `activity`: what is happening in that chamber, shown on its tile.
+
+Settings for the display as a whole:
+
+- `theme`: `light` (default) or `dark`, for a screen read from across the room.
+- `notice`: a line shown under the title, for everyone in the room.
+- `overview_after_min`: minutes without use before a chart goes back to the
+  overview (default 3, 0 for never).
+- `tile_hours`: hours of history in each tile's trend lines (default 24).
 
 ## Data files
 
@@ -153,7 +182,7 @@ prints what it finds and saves it to `data/<name>_check.txt`.
 
 ```
 python -m pip install -r requirements.txt
-python lab_monitor.py --demo                      preview with simulated data
+python lab_monitor.py --demo                      preview with simulated data, every state
 python lab_monitor.py --config configs/lab1.json
 python tests/run_tests.py
 ```

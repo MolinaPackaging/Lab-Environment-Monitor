@@ -165,6 +165,37 @@ timestamp_utc,timestamp_local,location,device,sensor,quantity,value,unit
 Quantities: `temperature`, `relative_humidity`, `dew_point`,
 `temperature_setpoint`, `relative_humidity_setpoint`.
 
+## Getting the data off the lab PCs
+
+The lab PCs use a general login, so no personal account is signed in on them.
+Each PC's OneDrive app is signed in to a generic account that holds only the
+monitoring folder, and the program's "copy data to folder" setting points there.
+
+`tools/onedrive_pull.py` then copies that folder to wherever the data should
+live (for example a SharePoint library synced to your computer). It reads the
+folder through an "anyone with the link can view" link, so nothing from the
+generic account is stored on your computer.
+
+```
+python3 tools/onedrive_pull.py --check              list the shared folder, copy nothing
+python3 tools/onedrive_pull.py                      copy new and changed files
+python3 tools/onedrive_pull.py --install-daily 07:30    run every day (Mac)
+```
+
+Settings go in `onedrive_pull_config.json` beside the script:
+
+```json
+{"share_link": "<the sharing link>", "destination": "<folder to copy into>"}
+```
+
+- Keep that file out of this repository (it is in `.gitignore`): the link opens
+  the folder to anyone who has it.
+- The tool never deletes: a file removed from OneDrive stays in the destination.
+- Each run writes its result to `_last_sync.txt` in the destination.
+- Microsoft does not document this way of reading a personal sharing link, so it
+  can stop working without notice. The output names the step that failed.
+- `python3 tests/test_onedrive_pull.py` tests it against a pretend OneDrive.
+
 ## Check tools
 
 `tools/` holds small read-only scripts for bringing up a new device. Each

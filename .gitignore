@@ -13,3 +13,5 @@ lab_monitor_config.json
 Thumbs.db
 Desktop.ini
 .claude/
+# The sharing link opens the data folder to anyone who has it: never commit it
+onedrive_pull_config.json
